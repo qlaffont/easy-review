@@ -28,16 +28,21 @@ const HOP_BY_HOP = new Set([
  */
 const STRIP_FROM_UPSTREAM_RESPONSE = new Set(["set-cookie", "content-encoding", "content-length", "transfer-encoding"]);
 
+/**
+ * The only browser headers GitHub needs. Forwarding everything also sends the host's own
+ * (`x-vercel-*`, `x-forwarded-*`, signed tokens…), which can push GitHub into 431/5xx.
+ */
+const FORWARDED_REQUEST_HEADERS = ["accept", "content-type", "x-github-api-version"];
+
 function forwardRequestHeaders(request: Request): Headers {
     const headers = new Headers();
 
-    request.headers.forEach((value, key) => {
-        if (HOP_BY_HOP.has(key.toLowerCase())) {
-            return;
+    for (const key of FORWARDED_REQUEST_HEADERS) {
+        const value = request.headers.get(key);
+        if (value) {
+            headers.set(key, value);
         }
-
-        headers.set(key, value);
-    });
+    }
 
     if (!headers.has("accept")) {
         headers.set("accept", "application/vnd.github+json");
