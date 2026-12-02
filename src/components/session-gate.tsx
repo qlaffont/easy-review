@@ -43,7 +43,8 @@ export function SessionGate({ children }: { children: React.ReactNode }) {
                                     <AppHeader />
                                 </div>
                             )}
-                            <main className="flex-1">{children}</main>
+                            {/* Full-width diffs span 100vw, which counts a classic scrollbar; clip (not hidden) keeps sticky bars working. */}
+                            <main className="flex-1 overflow-x-clip">{children}</main>
                             <AppFooter />
                         </div>
                         <EscapeToInboxHotkey />
