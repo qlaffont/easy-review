@@ -1,7 +1,6 @@
 import { useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
-import type { PullRequestHead } from "#/lib/query/invalidate.ts";
 import type {
     ConversationQueryData,
     FileDiffQueryData,
@@ -29,7 +28,7 @@ import { getInboxQueryData } from "#/lib/query/inbox.ts";
 import {
     invalidatePullRequestDetailForCheckPoll,
     invalidatePullRequestForManualRefresh,
-    pullRequestHeadMoved,
+    reloadPullRequestIfHeadMoved,
     revalidatePullRequestDetailForCheckPoll,
     revalidatePullRequestDetailInBackground,
 } from "#/lib/query/invalidate.ts";
@@ -310,7 +309,6 @@ export function usePullRequestPage(
  */
 export function useReloadPullRequestWhenHeadMoves(detail: PullRequestDetail | null): void {
     const queryClient = useQueryClient();
-    const seenHead = useRef<PullRequestHead | null>(null);
     const repository = detail?.repository;
     const number = detail?.number;
     const key = detail?.key;
@@ -320,12 +318,7 @@ export function useReloadPullRequestWhenHeadMoves(detail: PullRequestDetail | nu
         if (!repository || number === undefined || !key || !headSha) {
             return;
         }
-        const current = { key, headSha };
-        const moved = pullRequestHeadMoved(seenHead.current, current);
-        seenHead.current = current;
-        if (moved) {
-            void invalidatePullRequestForManualRefresh(queryClient, repository, number);
-        }
+        reloadPullRequestIfHeadMoved(queryClient, repository, number, headSha);
     }, [queryClient, repository, number, key, headSha]);
 }
 

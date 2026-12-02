@@ -2,7 +2,20 @@ import type { DiffSearchMatch } from "#/lib/diff-file-search.ts";
 import type { DiffLayout, SplitView } from "#/lib/diff-preferences.ts";
 import type { DiffLine, DiffSide, PendingLineComment, ReviewThread } from "#/lib/session/types.ts";
 
-export type LineTarget = { path: string; line: number; side: DiffSide; text: string };
+export type LineTarget = {
+    path: string;
+    /** Last line of the range; the comment shows under it. */
+    line: number;
+    side: DiffSide;
+    /** Text of the commented line(s), used as the original of a suggestion. */
+    text: string;
+    /** First line of a multi-line comment, on the same side. */
+    startLine?: number;
+};
+
+export function lineTargetKey(target: Pick<LineTarget, "side" | "line">): string {
+    return `${target.side}:${target.line}`;
+}
 
 export type SplitRow =
     | { key: string; kind: "hunk"; line: DiffLine; lineIndex: number }
@@ -18,6 +31,7 @@ export type SplitRow =
 
 export type LineAnnotations = {
     side: DiffSide;
+    /** 0 for comments that are not on a line of this diff (file comments, outdated threads). */
     line: number;
     text: string;
     pending: Array<PendingLineComment>;
@@ -116,7 +130,8 @@ function annotationsForTarget(
     threads: ReadonlyArray<ReviewThread>,
 ): LineAnnotations | null {
     const pending = pendingComments.filter(
-        (comment) => comment.path === path && comment.side === target.side && comment.line === target.line,
+        (comment) =>
+            comment.path === path && !comment.outdated && comment.side === target.side && comment.line === target.line,
     );
     const matchedThreads = threads.filter(
         (thread) => thread.path === path && thread.side === target.side && thread.line === target.line,
@@ -183,7 +198,7 @@ export function buildVirtualRows({
     splitView,
     pendingComments,
     threads,
-    compose,
+    composers,
 }: {
     lines: ReadonlyArray<DiffLine>;
     path: string;
@@ -191,9 +206,21 @@ export function buildVirtualRows({
     splitView: SplitView;
     pendingComments: ReadonlyArray<PendingLineComment>;
     threads: ReadonlyArray<ReviewThread>;
-    compose: LineTarget | null;
+    /** Open comment forms, one per commented line. */
+    composers: ReadonlyArray<LineTarget>;
 }): Array<DiffVirtualRow> {
     const rows: Array<DiffVirtualRow> = [];
+
+    // Comments GitHub no longer places on a line of the diff (file comments, outdated) go on top.
+    const unplaced = threads.filter((thread) => thread.path === path && thread.line === null);
+    const unplacedPending = pendingComments.filter((comment) => comment.path === path && comment.outdated);
+    if (unplaced.length > 0 || unplacedPending.length > 0) {
+        rows.push({
+            key: "notes-file",
+            kind: "notes",
+            notes: { side: "RIGHT", line: 0, text: "", pending: unplacedPending, threads: unplaced },
+        });
+    }
 
     function pushAnnotations(targets: ReadonlyArray<SideLine>, textFor: (target: SideLine) => string) {
         for (const target of targets) {
@@ -202,8 +229,10 @@ export function buildVirtualRows({
                 rows.push({ key: `notes-${target.side}-${target.line}`, kind: "notes", notes });
             }
         }
-        if (compose && targets.some((target) => target.side === compose.side && target.line === compose.line)) {
-            rows.push({ key: `compose-${compose.side}-${compose.line}`, kind: "compose", target: compose });
+        for (const compose of composers) {
+            if (targets.some((target) => target.side === compose.side && target.line === compose.line)) {
+                rows.push({ key: `compose-${compose.side}-${compose.line}`, kind: "compose", target: compose });
+            }
         }
     }
 

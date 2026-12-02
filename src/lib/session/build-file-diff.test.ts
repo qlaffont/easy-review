@@ -83,3 +83,68 @@ describe("buildFileDiff", () => {
         expect(hidden.lines.some((line) => line.kind === "del" || line.kind === "add")).toBe(false);
     });
 });
+
+describe("materializeFileDiff with GitHub's patch", () => {
+    const before = Array.from({ length: 30 }, (_, index) => `L${index + 1}`);
+    // Insert a block "{", "Y", "}," right after line 10, between identical neighbours.
+    const beforeLines = [...before.slice(0, 10), "{", "X", "},", ...before.slice(10)];
+    const afterLines = [...beforeLines.slice(0, 13), "{", "Y", "},", ...beforeLines.slice(13)];
+    const beforeText = `${beforeLines.join("\n")}\n`;
+    const afterText = `${afterLines.join("\n")}\n`;
+    // Git chose to place the block one line later than a naive diff might: "},\n{\nY" after line 12.
+    const patch = [
+        "@@ -10,6 +10,9 @@ function outer() {",
+        " L10",
+        " {",
+        " X",
+        "+},",
+        "+{",
+        "+Y",
+        " },",
+        " L11",
+        " L12",
+    ].join("\n");
+
+    it("shows exactly the patch hunks, with its section heading", () => {
+        const diff = materializeFileDiff("a.ts", beforeText, afterText, { patch });
+        const hunk = diff.lines.find((line) => line.kind === "hunk");
+        expect(hunk?.text).toBe("@@ -10,6 +10,9 @@ function outer() {");
+        const added = diff.lines.filter((line) => line.kind === "add").map((line) => line.newNumber);
+        expect(added).toEqual([13, 14, 15]);
+        const shownNew = diff.lines.flatMap((line) => (line.newNumber === null ? [] : [line.newNumber]));
+        expect(Math.min(...shownNew)).toBe(10);
+        expect(Math.max(...shownNew)).toBe(18);
+    });
+
+    it("falls back to its own diff when the patch does not match the texts", () => {
+        const stale = patch.replace(" X", " Z");
+        const diff = materializeFileDiff("a.ts", beforeText, afterText, { patch: stale });
+        expect(diff.lines.filter((line) => line.kind === "add")).toHaveLength(3);
+        expect(diff.lines.find((line) => line.kind === "hunk")?.text).not.toContain("function outer");
+    });
+
+    it("keeps pinned lines visible outside the hunks", () => {
+        const diff = materializeFileDiff("a.ts", beforeText, afterText, {
+            patch,
+            pinned: new Set(["RIGHT:30"]),
+        });
+        expect(diff.lines.some((line) => line.kind === "context" && line.newNumber === 30)).toBe(true);
+    });
+
+    it("hides whitespace-only changes inside the hunks", () => {
+        const old = "a\nb\nc\n";
+        const next = "a\n  b\nc\nd\n";
+        const wsPatch = ["@@ -1,3 +1,4 @@", " a", "-b", "+  b", " c", "+d"].join("\n");
+        const diff = materializeFileDiff("a.ts", old, next, { patch: wsPatch, ignoreWhitespace: true });
+        expect(diff.lines.filter((line) => line.kind === "del")).toHaveLength(0);
+        expect(diff.lines.filter((line) => line.kind === "add").map((line) => line.text)).toEqual(["d"]);
+        expect(diff.lines.find((line) => line.newNumber === 2)?.text).toBe("  b");
+    });
+
+    it("handles added files and a missing final newline", () => {
+        const added = materializeFileDiff("a.ts", "", "x\ny", {
+            patch: ["@@ -0,0 +1,2 @@", "+x", "+y", "\\ No newline at end of file"].join("\n"),
+        });
+        expect(added.lines.filter((line) => line.kind === "add").map((line) => line.text)).toEqual(["x", "y"]);
+    });
+});

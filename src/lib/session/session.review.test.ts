@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FakeGithub } from "#/lib/session/testing/fake-github.ts";
 import type { MemoryStore } from "#/lib/session/testing/memory-store.ts";
@@ -109,7 +109,10 @@ describe("staged review drafts", () => {
                 path: "src/a.ts",
                 line: 1,
                 side: "RIGHT",
+                startLine: null,
+                startSide: null,
                 body: "Still pending",
+                outdated: false,
             },
         ];
         github.updatePendingReviewComment = async (_token, nodeId, body) => {
@@ -144,8 +147,59 @@ describe("staged review drafts", () => {
         github.setPullRequestHead(TOKEN, "acme/api", 1, "sha-bbb");
         await session.refreshPullRequest("acme/api", 1);
 
+        expect(session.getReviewDraft("acme/api", 1)).toMatchObject({ stale: true, headSha: "sha-aaa" });
+    });
+
+    it("still stages and submits a stale draft, as GitHub does after a push", async () => {
+        const session = await connectedWithPr();
+        await session.addPendingComment("acme/api", 1, {
+            path: "src/a.ts",
+            line: 1,
+            side: "RIGHT",
+            body: "aimed at old tip",
+        });
+        github.setPullRequestHead(TOKEN, "acme/api", 1, "sha-bbb");
+        await session.refreshPullRequest("acme/api", 1);
         expect(session.getReviewDraft("acme/api", 1).stale).toBe(true);
-        await expect(session.submitReview("acme/api", 1)).rejects.toMatchObject({ kind: "unknown" });
+
+        await session.addPendingComment("acme/api", 1, {
+            path: "src/a.ts",
+            line: 2,
+            side: "RIGHT",
+            body: "aimed at new tip",
+        });
+        expect(session.getReviewDraft("acme/api", 1).comments.map((comment) => comment.body)).toEqual([
+            "aimed at old tip",
+            "aimed at new tip",
+        ]);
+        expect(github.calls.filter((call) => call === "createPendingReview")).toHaveLength(1);
+        await expect(session.getReviewBlockedReason("acme/api", 1)).resolves.toBeNull();
+
+        await session.submitReview("acme/api", 1);
+
+        expect(github.submittedReviews).toHaveLength(1);
+        await expect(github.getViewerPendingReview(TOKEN, "acme/api", 1, "quentin")).resolves.toBeNull();
+        expect(session.getReviewDraft("acme/api", 1)).toMatchObject({ stale: false, comments: [] });
+    });
+
+    it("rebinds a local-only draft to the live head and submits it there", async () => {
+        await store.set(
+            "review-draft:quentin:acme/api#1",
+            JSON.stringify({
+                repository: "acme/api",
+                number: 1,
+                headSha: "sha-old",
+                event: "comment",
+                body: "",
+                stale: true,
+                comments: [{ path: "src/a.ts", line: 1, side: "RIGHT", id: "local", body: "never uploaded" }],
+            }),
+        );
+        const session = await connectedWithPr();
+
+        expect(session.getReviewDraft("acme/api", 1)).toMatchObject({ stale: false, headSha: "sha-aaa" });
+        await session.submitReview("acme/api", 1);
+        expect(github.submittedReviews[0]).toMatchObject({ headSha: "sha-aaa" });
     });
 
     it("does not mark an empty draft stale when the head moves after submit", async () => {
@@ -372,6 +426,226 @@ describe("staged review drafts", () => {
 
         expect(session.getReviewDraft("acme/api", 1).comments).toEqual([]);
         expect(store.entries()["review-draft:quentin:acme/api#1"]).toBeUndefined();
+    });
+});
+
+describe("draft sync with the head and GitHub's pending review", () => {
+    const LINE = { path: "src/a.ts", line: 1, side: "RIGHT" as const };
+
+    async function connectedOnly() {
+        const session = createEasyReviewSession({ github, queryClient: createTestQueryClient(), store });
+        await session.connect(TOKEN);
+        return session;
+    }
+
+    it("syncs as soon as the overview is read, and again only when the head moves", async () => {
+        const first = await connectedWithPr();
+        await first.addPendingComment("acme/api", 1, { ...LINE, body: "staged yesterday" });
+        github.setPullRequestHead(TOKEN, "acme/api", 1, "sha-bbb");
+
+        const session = await connectedOnly();
+        await session.readPullRequestDetail("acme/api", 1);
+        await vi.waitFor(() => expect(session.getReviewDraft("acme/api", 1).stale).toBe(true));
+        expect(session.getReviewDraft("acme/api", 1).comments.map((comment) => comment.body)).toEqual([
+            "staged yesterday",
+        ]);
+
+        const lookups = () => github.calls.filter((call) => call === "getViewerPendingReview").length;
+        const before = lookups();
+        await session.readPullRequestDetail("acme/api", 1);
+        await session.readPullRequestDetail("acme/api", 1);
+        expect(lookups()).toBe(before);
+
+        github.setPullRequestHead(TOKEN, "acme/api", 1, "sha-ccc");
+        await session.readPullRequestDetail("acme/api", 1);
+        await vi.waitFor(() => expect(lookups()).toBe(before + 1));
+    });
+
+    it("adopts the viewer's GitHub pending review on first read", async () => {
+        const first = await connectedWithPr();
+        await first.addPendingComment("acme/api", 1, { ...LINE, body: "from another device" });
+        await store.remove("review-draft:quentin:acme/api#1");
+
+        const session = await connectedOnly();
+        await session.readPullRequestDetail("acme/api", 1);
+
+        await vi.waitFor(() =>
+            expect(session.getReviewDraft("acme/api", 1)).toMatchObject({
+                githubReviewId: 1,
+                stale: false,
+                comments: [
+                    expect.objectContaining({ body: "from another device", githubCommentId: expect.any(Number) }),
+                ],
+            }),
+        );
+    });
+
+    it("rebinds a verdict-only draft to the new head without marking it stale", async () => {
+        const session = await connectedWithPr();
+        await session.setReviewEvent("acme/api", 1, "approve");
+        await session.setReviewBody("acme/api", 1, "LGTM");
+
+        github.setPullRequestHead(TOKEN, "acme/api", 1, "sha-bbb");
+        await session.refreshPullRequest("acme/api", 1);
+
+        expect(session.getReviewDraft("acme/api", 1)).toMatchObject({
+            stale: false,
+            headSha: "sha-bbb",
+            event: "approve",
+            body: "LGTM",
+        });
+        await expect(session.getReviewBlockedReason("acme/api", 1)).resolves.toBeNull();
+    });
+
+    it("discards a stale draft on GitHub too, so it does not come back", async () => {
+        const session = await connectedWithPr();
+        await session.addPendingComment("acme/api", 1, { ...LINE, body: "old" });
+        github.setPullRequestHead(TOKEN, "acme/api", 1, "sha-bbb");
+        await session.refreshPullRequest("acme/api", 1);
+        expect(session.getReviewDraft("acme/api", 1).stale).toBe(true);
+
+        await session.discardReviewDraft("acme/api", 1);
+
+        expect(github.calls).toContain("deletePendingReview");
+        await expect(github.getViewerPendingReview(TOKEN, "acme/api", 1, "quentin")).resolves.toBeNull();
+        await session.refreshPullRequest("acme/api", 1);
+        expect(session.getReviewDraft("acme/api", 1)).toMatchObject({ stale: false, comments: [] });
+    });
+
+    it("discards cleanly when GitHub has no pending review", async () => {
+        const session = await connectedWithPr();
+        await session.setReviewBody("acme/api", 1, "never mind");
+
+        await session.discardReviewDraft("acme/api", 1);
+
+        expect(github.calls).not.toContain("deletePendingReview");
+        expect(session.getReviewDraft("acme/api", 1).body).toBe("");
+    });
+
+    it("drops synced comments once GitHub's pending review is gone, keeping ones never uploaded", async () => {
+        const session = await connectedWithPr();
+        await session.addPendingComment("acme/api", 1, { ...LINE, body: "submitted on github.com" });
+        await github.deletePendingReview(TOKEN, "acme/api", 1, 1);
+
+        await session.refreshPullRequest("acme/api", 1);
+
+        expect(session.getReviewDraft("acme/api", 1).comments).toEqual([]);
+        expect(session.getReviewDraft("acme/api", 1).githubReviewId).toBeUndefined();
+    });
+
+    it("does not bring back a comment deleted from the pending review on GitHub", async () => {
+        const session = await connectedWithPr();
+        await session.addPendingComment("acme/api", 1, { ...LINE, body: "deleted remotely" });
+        const nodeId = session.getReviewDraft("acme/api", 1).comments[0]!.githubCommentNodeId!;
+        await github.deletePendingReviewComment(TOKEN, nodeId);
+
+        await session.refreshPullRequest("acme/api", 1);
+
+        expect(session.getReviewDraft("acme/api", 1).comments).toEqual([]);
+    });
+
+    it("keeps a staged comment's id across the refresh that follows its upload", async () => {
+        const session = await connectedWithPr();
+        const staged = session.addPendingComment("acme/api", 1, { ...LINE, body: "first" });
+        const { id } = session.getReviewDraft("acme/api", 1).comments[0]!;
+        await staged;
+
+        await session.refreshPullRequest("acme/api", 1);
+        expect(session.getReviewDraft("acme/api", 1).comments[0]?.id).toBe(id);
+
+        await session.updatePendingComment("acme/api", 1, id, "edited");
+        expect(github.calls).toContain("updatePendingReviewComment");
+        await session.refreshPullRequest("acme/api", 1);
+        expect(session.getReviewDraft("acme/api", 1).comments.map((comment) => comment.body)).toEqual(["edited"]);
+    });
+
+    it("keeps a second local comment on a line that already has a GitHub one", async () => {
+        github.getViewerPendingReview = async () => ({
+            reviewId: 42,
+            reviewNodeId: "PRR_pending",
+            body: "",
+            commitId: "sha-aaa",
+        });
+        github.listPendingReviewComments = async () => [
+            { id: 7, nodeId: "N7", ...LINE, startLine: null, startSide: null, body: "on GitHub", outdated: false },
+        ];
+        await store.set(
+            "review-draft:quentin:acme/api#1",
+            JSON.stringify({
+                repository: "acme/api",
+                number: 1,
+                headSha: "sha-aaa",
+                event: "comment",
+                body: "",
+                stale: false,
+                comments: [
+                    { ...LINE, id: "a", body: "on GitHub" },
+                    { ...LINE, id: "b", body: "second thought" },
+                ],
+            }),
+        );
+
+        const session = await connectedWithPr();
+
+        expect(session.getReviewDraft("acme/api", 1).comments.map((comment) => comment.body)).toEqual([
+            "on GitHub",
+            "second thought",
+        ]);
+        // Saved before multi-line comments existed.
+        expect(session.getReviewDraft("acme/api", 1).comments[1]).toMatchObject({ startLine: null, startSide: null });
+    });
+
+    it("shows each staged comment once while the review is being submitted", async () => {
+        const session = await connectedWithPr();
+        await session.addPendingComment("acme/api", 1, { ...LINE, body: "only once" });
+        await session.loadReviewThreads("acme/api", 1);
+        const release = github.deferNext();
+
+        const submission = session.submitReview("acme/api", 1);
+        await Promise.resolve();
+
+        const shown = session
+            .getReviewThreads("acme/api", 1)
+            .items.filter((thread) => thread.comments.some((comment) => comment.body === "only once"));
+        expect(shown).toHaveLength(1);
+        expect(shown[0]!.comments[0]).toMatchObject({ sending: true });
+
+        release();
+        await submission;
+    });
+
+    it("stages, reloads and publishes multi-line comments", async () => {
+        const inputs: Array<{ startLine?: number | null; startSide?: string | null }> = [];
+        const upload = github.addPullRequestReviewThread.bind(github);
+        github.addPullRequestReviewThread = (token, input) => {
+            inputs.push(input);
+            return upload(token, input);
+        };
+        const session = await connectedWithPr();
+
+        await session.addPendingComment("acme/api", 1, { ...LINE, line: 3, startLine: 1, body: "range" });
+        await session.addPendingComment("acme/api", 1, { ...LINE, startLine: 1, body: "same line" });
+        await session.addSingleLineComment("acme/api", 1, {
+            ...LINE,
+            line: 4,
+            startLine: 2,
+            startSide: "LEFT",
+            body: "now",
+        });
+
+        expect(inputs).toEqual([
+            expect.objectContaining({ startLine: 1, startSide: "RIGHT" }),
+            expect.objectContaining({ startLine: null, startSide: null }),
+            expect.objectContaining({ startLine: 2, startSide: "LEFT" }),
+        ]);
+
+        const reloaded = await connectedWithPr();
+        expect(
+            reloaded.getReviewDraft("acme/api", 1).comments.map(({ startLine, startSide }) => [startLine, startSide]),
+        ).toEqual([
+            [1, "RIGHT"],
+            [null, null],
+        ]);
     });
 });
 

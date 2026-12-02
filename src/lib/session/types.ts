@@ -289,6 +289,8 @@ export type PullRequestFile = {
     /** Per-viewer viewed state from GitHub (`PullRequestChangedFile.viewerViewedState`). */
     viewerViewedState?: GithubFileViewedState /** Unknown (no patch from GitHub, commit-range view, …) means every line is offered. */;
     commentableLines?: CommentableLines;
+    /** GitHub's unified patch for this file (REST `pulls/files`). Absent when GitHub omits it (very large files). */
+    patch?: string;
 };
 
 export type DiffLineKind = "context" | "add" | "del" | "hunk" | "gap";
@@ -345,7 +347,16 @@ export type PendingLineComment = {
     path: string;
     line: number;
     side: DiffSide;
+    /** First line of a multi-line range; null for a single-line comment. */
+    startLine: number | null;
+    /** Side of `startLine`; null for a single-line comment. */
+    startSide: DiffSide | null;
     body: string;
+    /**
+     * Set when GitHub no longer places this pending comment on the diff (its line is gone from the
+     * head). `line` is then GitHub's `original_line`. Still submitted or removed with the review.
+     */
+    outdated?: boolean;
     /** Set when synced to a GitHub pending review comment. */
     githubCommentId?: number;
     /** GraphQL node id required to edit or delete a pending review comment. */
@@ -353,8 +364,8 @@ export type PendingLineComment = {
 };
 
 /**
- * Everything the reviewer has staged for one pull request. Keyed and persisted with the head
- * SHA so a push that moves the tip can invalidate comments aimed at vanished lines.
+ * Everything the reviewer has staged for one pull request. `headSha` is the GitHub pending review's
+ * commit when there is one, else the live head.
  */
 export type ReviewDraft = {
     repository: string;
@@ -365,8 +376,9 @@ export type ReviewDraft = {
     body: string;
     comments: Array<PendingLineComment>;
     /**
-     * Set when the live head no longer matches `headSha`. The draft is kept so the reviewer can
-     * read it, but submit is blocked until they discard or the session rebuilds against the new tip.
+     * Informational: the viewer's GitHub pending review (with comments) sits on a commit older than
+     * the live head. Nothing is blocked — GitHub accepts the review and new comments after a push,
+     * and comments whose lines changed come back `outdated`.
      */
     stale: boolean;
     /** GitHub pending review id when the draft is synced server-side. */
@@ -554,8 +566,14 @@ export type ReviewThread = {
     path: string;
     /** First line of a multi-line comment range (GitHub `startLine`), when set. */
     startLine: number | null;
+    /** Side of `startLine` (GitHub `startDiffSide`), when set. */
+    startSide: DiffSide | null;
     line: number | null;
+    /** Line the thread was first written against (GitHub `originalLine`); stays set when outdated. */
+    originalLine: number | null;
     side: DiffSide | null;
+    /** Whether the thread is on a line range or on the whole file (GitHub `subjectType`). */
+    subjectType: "line" | "file";
     isResolved: boolean;
     /** True when the commented lines no longer exist on the PR head (GitHub `isOutdated`). */
     isOutdated: boolean;

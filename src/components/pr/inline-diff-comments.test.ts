@@ -37,6 +37,9 @@ const thread: ReviewThread = {
     id: "thread-1",
     path: "src/a.ts",
     startLine: null,
+    startSide: null,
+    originalLine: null,
+    subjectType: "line",
     line: 1,
     side: "RIGHT",
     isResolved: false,
@@ -45,7 +48,15 @@ const thread: ReviewThread = {
     comments: [comment],
 };
 
-const pending: PendingLineComment = { id: "p1", path: "src/a.ts", line: 1, side: "RIGHT", body: "My pending note." };
+const pending: PendingLineComment = {
+    id: "p1",
+    path: "src/a.ts",
+    line: 1,
+    side: "RIGHT",
+    startLine: null,
+    startSide: null,
+    body: "My pending note.",
+};
 
 function render(props: { minimized: boolean; threads?: Array<ReviewThread>; pending?: Array<PendingLineComment> }) {
     return renderToStaticMarkup(

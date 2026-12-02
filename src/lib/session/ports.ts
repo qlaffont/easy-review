@@ -199,7 +199,10 @@ export type GithubClient = {
             headSha: string;
             event: ReviewEvent;
             body: string;
-            comments: ReadonlyArray<Pick<PendingLineComment, "path" | "line" | "side" | "body">>;
+            comments: ReadonlyArray<
+                Pick<PendingLineComment, "path" | "line" | "side" | "body"> &
+                    Partial<Pick<PendingLineComment, "startLine" | "startSide">>
+            >;
             /** When set, submit an existing GitHub pending review instead of creating a new one. */
             githubReviewId?: number;
         },
@@ -213,6 +216,9 @@ export type GithubClient = {
             path: string;
             line: number;
             side: DiffSide;
+            /** First line of a multi-line range; omit or null for a single line. */
+            startLine?: number | null;
+            startSide?: DiffSide | null;
             /** When set, attach the thread to an existing pending review instead of publishing immediately. */
             pullRequestReviewNodeId?: string;
         },
@@ -433,10 +439,17 @@ export type GithubClient = {
             path: string;
             line: number;
             side: DiffSide;
+            startLine?: number | null;
+            startSide?: DiffSide | null;
             body: string;
         },
     ): Promise<{ commentId: number }>;
-    /** List line comments on a pending review. */
+    /** Delete the viewer's pending review and its comments. Resolves when GitHub has no such pending review. */
+    deletePendingReview(token: string, repository: string, number: number, reviewId: number): Promise<void>;
+    /**
+     * New line comments on a pending review (replies to existing threads are left out). `outdated`
+     * rows have no place on the current diff; `line` is then GitHub's `original_line`.
+     */
     listPendingReviewComments(
         token: string,
         repository: string,
@@ -449,7 +462,10 @@ export type GithubClient = {
             path: string;
             line: number;
             side: DiffSide;
+            startLine: number | null;
+            startSide: DiffSide | null;
             body: string;
+            outdated: boolean;
         }>
     >;
     /** Edit a pending review line comment through its GraphQL node id. */

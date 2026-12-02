@@ -23,15 +23,28 @@ export type DiffMaterializeOptions = {
      * region (GitHub-style expand). `all` reveals the whole region.
      */
     expansions?: Record<string, { fromStart?: number; fromEnd?: number; all?: boolean }>;
+    /**
+     * GitHub's unified patch for the file. When it matches both texts, the hunks follow it line for
+     * line, so what is shown by default is exactly what GitHub accepts review comments on.
+     */
+    patch?: string;
+    /** Lines (`LEFT:12`, `RIGHT:40`) kept visible whatever the context, e.g. under review comments. */
+    pinned?: ReadonlySet<string>;
 };
 
 export const DEFAULT_DIFF_CONTEXT_LINES = 3;
 export const DIFF_EXPAND_CHUNK = 20;
 
-type AlignedRow =
+type AlignedRow = (
     | { type: "equal"; oldNumber: number; newNumber: number; text: string }
     | { type: "del"; oldNumber: number; text: string }
-    | { type: "add"; newNumber: number; text: string };
+    | { type: "add"; newNumber: number; text: string }
+) & {
+    /** Inside one of GitHub's patch hunks. */
+    inPatch?: boolean;
+    /** Section heading GitHub prints after a hunk's `@@` (enclosing function or class). */
+    heading?: string;
+};
 
 function decodeText(bytes: Uint8Array): string {
     return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
@@ -93,10 +106,20 @@ function emptyDiff(path: string, stub: FileStubReason | null): FileDiff {
 }
 
 function alignRows(before: string, after: string, ignoreWhitespace: boolean): Array<AlignedRow> {
+    return alignText(before, after, ignoreWhitespace, 1, 1);
+}
+
+function alignText(
+    before: string,
+    after: string,
+    ignoreWhitespace: boolean,
+    firstOld: number,
+    firstNew: number,
+): Array<AlignedRow> {
     const changes = diffLines(before, after, { ignoreWhitespace });
     const rows: Array<AlignedRow> = [];
-    let oldNumber = 1;
-    let newNumber = 1;
+    let oldNumber = firstOld;
+    let newNumber = firstNew;
 
     for (const change of changes) {
         const chunk = splitLines(change.value);
@@ -123,13 +146,151 @@ function alignRows(before: string, after: string, ignoreWhitespace: boolean): Ar
     return rows;
 }
 
+const PATCH_HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$/;
+
+/**
+ * Aligned rows of the whole file, taken from GitHub's patch inside its hunks and from the
+ * (identical) unchanged text between them. Null when the patch does not describe these texts,
+ * e.g. it was fetched for another head commit.
+ */
+function alignRowsFromPatch(
+    oldLines: ReadonlyArray<string>,
+    newLines: ReadonlyArray<string>,
+    patch: string,
+    ignoreWhitespace: boolean,
+): Array<AlignedRow> | null {
+    const rows: Array<AlignedRow> = [];
+    let oldNumber = 1;
+    let newNumber = 1;
+    let inHunk = false;
+    let heading: string | undefined;
+    let changeBlock: { dels: Array<string>; adds: Array<string>; oldStart: number; newStart: number } | null = null;
+
+    function pushUnchangedUntil(nextOld: number): boolean {
+        while (oldNumber < nextOld) {
+            const text = newLines[newNumber - 1];
+            if (text === undefined || oldLines[oldNumber - 1] !== text) {
+                return false;
+            }
+            rows.push({ type: "equal", oldNumber: oldNumber++, newNumber: newNumber++, text });
+        }
+        return true;
+    }
+
+    function pushPatchRow(row: AlignedRow) {
+        rows.push(heading === undefined ? { ...row, inPatch: true } : { ...row, inPatch: true, heading });
+        heading = undefined;
+    }
+
+    function flushChangeBlock() {
+        if (!changeBlock) {
+            return;
+        }
+        const block = changeBlock;
+        changeBlock = null;
+        const blockRows = ignoreWhitespace
+            ? alignText(joinLines(block.dels), joinLines(block.adds), true, block.oldStart, block.newStart)
+            : [
+                  ...block.dels.map((text, index) => ({
+                      type: "del" as const,
+                      oldNumber: block.oldStart + index,
+                      text,
+                  })),
+                  ...block.adds.map((text, index) => ({
+                      type: "add" as const,
+                      newNumber: block.newStart + index,
+                      text,
+                  })),
+              ];
+        for (const row of blockRows) {
+            // A whitespace-only change shows the new text, like GitHub's ?w=1.
+            const text = row.type === "equal" ? (newLines[row.newNumber - 1] ?? row.text) : row.text;
+            pushPatchRow({ ...row, text });
+        }
+    }
+
+    for (const raw of patch.split("\n")) {
+        const header = PATCH_HUNK_HEADER.exec(raw);
+        if (header) {
+            flushChangeBlock();
+            const oldCount = header[2] === undefined ? 1 : Number(header[2]);
+            const newCount = header[4] === undefined ? 1 : Number(header[4]);
+            // An empty side names the line *before* the hunk.
+            const nextOld = Number(header[1]) + (oldCount === 0 ? 1 : 0);
+            const nextNew = Number(header[3]) + (newCount === 0 ? 1 : 0);
+            if (nextOld < oldNumber || nextOld - oldNumber !== nextNew - newNumber) {
+                return null;
+            }
+            if (!pushUnchangedUntil(nextOld)) {
+                return null;
+            }
+            inHunk = true;
+            heading = header[5]?.trim() || undefined;
+            continue;
+        }
+        if (!inHunk || raw.startsWith("\\")) {
+            continue;
+        }
+
+        const mark = raw[0];
+        const text = raw.slice(1);
+        if (mark === "-" || mark === "+") {
+            changeBlock ??= { dels: [], adds: [], oldStart: oldNumber, newStart: newNumber };
+            if (mark === "-") {
+                if (oldLines[oldNumber - 1] !== text) {
+                    return null;
+                }
+                changeBlock.dels.push(text);
+                oldNumber++;
+            } else {
+                if (newLines[newNumber - 1] !== text) {
+                    return null;
+                }
+                changeBlock.adds.push(text);
+                newNumber++;
+            }
+            continue;
+        }
+
+        // A blank context line may lose its leading space on the way; anything else is foreign.
+        if (mark !== " " && raw !== "") {
+            return null;
+        }
+        if (raw === "" && (oldLines[oldNumber - 1] !== "" || newLines[newNumber - 1] !== "")) {
+            continue;
+        }
+        flushChangeBlock();
+        if (oldLines[oldNumber - 1] !== text || newLines[newNumber - 1] !== text) {
+            return null;
+        }
+        pushPatchRow({ type: "equal", oldNumber: oldNumber++, newNumber: newNumber++, text });
+    }
+    flushChangeBlock();
+
+    if (oldLines.length - oldNumber !== newLines.length - newNumber) {
+        return null;
+    }
+    if (!pushUnchangedUntil(oldLines.length + 1)) {
+        return null;
+    }
+    return rows;
+}
+
+function joinLines(lines: ReadonlyArray<string>): string {
+    return lines.length === 0 ? "" : `${lines.join("\n")}\n`;
+}
+
 function gapId(oldStart: number, oldEnd: number, newStart: number, newEnd: number): string {
     return `${oldStart}-${oldEnd}:${newStart}-${newEnd}`;
 }
 
 function toDiffLines(before: string, after: string, options: DiffMaterializeOptions): Array<DiffLine> {
     const contextLines = options.contextLines ?? DEFAULT_DIFF_CONTEXT_LINES;
-    const rows = alignRows(before, after, options.ignoreWhitespace ?? false);
+    const ignoreWhitespace = options.ignoreWhitespace ?? false;
+    const fromPatch = options.patch
+        ? alignRowsFromPatch(splitLines(before), splitLines(after), options.patch, ignoreWhitespace)
+        : null;
+    const rows = fromPatch ?? alignRows(before, after, ignoreWhitespace);
 
     if (rows.length === 0) {
         return [];
@@ -141,24 +302,43 @@ function toDiffLines(before: string, after: string, options: DiffMaterializeOpti
 
     const visible = new Set<number>();
 
-    for (let index = 0; index < rows.length; index++) {
-        if (rows[index]!.type !== "equal") {
-            visible.add(index);
+    if (fromPatch && !ignoreWhitespace) {
+        // Exactly GitHub's hunks.
+        for (const [index, row] of rows.entries()) {
+            if (row.inPatch) {
+                visible.add(index);
+            }
+        }
+    } else {
+        for (let index = 0; index < rows.length; index++) {
+            if (rows[index]!.type !== "equal") {
+                visible.add(index);
+            }
+        }
+
+        // Context around each change; with a patch, never past GitHub's hunks (not commentable).
+        for (let index = 0; index < rows.length; index++) {
+            if (rows[index]!.type === "equal") {
+                continue;
+            }
+
+            for (let offset = 1; offset <= contextLines; offset++) {
+                for (const neighbour of [index - offset, index + offset]) {
+                    const row = rows[neighbour];
+                    if (row?.type === "equal" && (!fromPatch || row.inPatch)) {
+                        visible.add(neighbour);
+                    }
+                }
+            }
         }
     }
 
-    // Context around each change.
-    for (let index = 0; index < rows.length; index++) {
-        if (rows[index]!.type === "equal") {
-            continue;
-        }
-
-        for (let offset = 1; offset <= contextLines; offset++) {
-            if (index - offset >= 0 && rows[index - offset]!.type === "equal") {
-                visible.add(index - offset);
-            }
-            if (index + offset < rows.length && rows[index + offset]!.type === "equal") {
-                visible.add(index + offset);
+    if (options.pinned && options.pinned.size > 0) {
+        for (const [index, row] of rows.entries()) {
+            const left = row.type === "add" ? null : `LEFT:${row.oldNumber}`;
+            const right = row.type === "del" ? null : `RIGHT:${row.newNumber}`;
+            if ((left && options.pinned.has(left)) || (right && options.pinned.has(right))) {
+                visible.add(index);
             }
         }
     }
@@ -351,10 +531,11 @@ function hunkHeader(block: Array<AlignedRow>): DiffLine {
     if (newCount === 0) {
         newStart = 0;
     }
+    const heading = block.find((row) => row.heading)?.heading;
 
     return {
         kind: "hunk",
-        text: `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
+        text: `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${heading ? ` ${heading}` : ""}`,
         oldNumber: null,
         newNumber: null,
     };

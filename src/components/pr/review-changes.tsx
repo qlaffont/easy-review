@@ -21,8 +21,10 @@ import {
 } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useRef, useState, lazy, Suspense, type CSSProperties } from "react";
 
+import type { LineDraft } from "#/components/pr/file-diff-viewer.tsx";
 import type { FileDiff as FileDiffPayload, PullRequestFile } from "#/lib/session/types.ts";
 
+import { CommentUiStateProvider } from "#/components/pr/comment-ui-state.tsx";
 import { CommitRangePicker, type CommitRangeValue } from "#/components/pr/commit-range-picker.tsx";
 import { DiffSettingsMenu } from "#/components/pr/diff-settings-menu.tsx";
 import { ReviewChangesMenu } from "#/components/pr/review-changes-menu.tsx";
@@ -110,6 +112,23 @@ export function ReviewChanges({
     const rangeLoadAttempt = useRef(0);
     const rangeDiffAttempt = useRef(0);
     const [scrollFileListToSelection, setScrollFileListToSelection] = useState(false);
+    /** Comment forms open per file path; they outlive switching files, like on GitHub. */
+    const [lineDrafts, setLineDrafts] = useState<Record<string, Array<LineDraft>>>({});
+    const [discardingDraft, setDiscardingDraft] = useState(false);
+    const hasUnsentText = Object.values(lineDrafts).some((drafts) => drafts.some((draft) => draft.body.trim()));
+
+    useEffect(() => {
+        setLineDrafts({});
+    }, [repository, number]);
+
+    useEffect(() => {
+        if (!hasUnsentText) {
+            return;
+        }
+        const onBeforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
+        window.addEventListener("beforeunload", onBeforeUnload);
+        return () => window.removeEventListener("beforeunload", onBeforeUnload);
+    }, [hasUnsentText]);
 
     const isolatingRange = commitRange.mode === "range";
     const filesItems = isolatingRange ? (rangeFiles ?? []) : files.items;
@@ -295,17 +314,37 @@ export function ReviewChanges({
         needsLargeConfirm,
     ]);
 
-    const pendingOnFile = draft.comments.filter((comment) => comment.path === selectedPath);
+    // Comments only line up with the full pull request's diff, not with a commit range.
+    const pendingOnFile = isolatingRange ? [] : draft.comments.filter((comment) => comment.path === selectedPath);
     const pendingGithubCommentIds = new Set(
         pendingOnFile.flatMap((comment) => (comment.githubCommentId === undefined ? [] : [comment.githubCommentId])),
     );
-    const threadsOnFile = selectedPath
-        ? threads.items.filter(
-              (thread) =>
-                  thread.path === selectedPath &&
-                  !thread.comments.some((comment) => pendingGithubCommentIds.has(comment.databaseId)),
-          )
-        : [];
+    // A pending comment already shows as a pending card; drop its GitHub thread only when the
+    // pending comment starts it (a pending reply keeps the thread and everyone else's comments).
+    const threadsOnFile =
+        selectedPath && !isolatingRange
+            ? threads.items.filter(
+                  (thread) =>
+                      thread.path === selectedPath &&
+                      !pendingGithubCommentIds.has(thread.comments[0]?.databaseId ?? Number.NaN),
+              )
+            : [];
+    const commentBlockedReason = isolatingRange
+        ? "Comments can only be added on the full pull request diff. Switch back to all commits to comment."
+        : null;
+
+    async function discardStaleDraft() {
+        setDiscardingDraft(true);
+        try {
+            await notifyAction(() => session.discardReviewDraft(repository, number), {
+                loading: "Discarding pending review…",
+                success: "Pending review discarded",
+                error: "Could not discard the pending review.",
+            });
+        } finally {
+            setDiscardingDraft(false);
+        }
+    }
     const fileCount = filesStatus === "ready" ? filesItems.length : null;
     const activeDiff = isolatingRange ? rangeDiff : (selectedDiff?.diff ?? null);
     const displayDiff = activeDiff && selectedPath && activeDiff.path === selectedPath ? activeDiff : null;
@@ -417,293 +456,343 @@ export function ReviewChanges({
 
     return (
         <div className={cn(preferences.fullWidth && "relative left-1/2 w-screen max-w-[100vw] -translate-x-1/2 px-4")}>
-            <section id="review" className="flex min-h-0 scroll-mt-20 flex-col overflow-hidden rounded-lg border">
-                <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-muted/40 px-3 py-2">
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <h2 className="shrink-0 text-sm font-medium">
-                            Files changed
-                            {fileCount !== null ? (
-                                <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">
-                                    {fileCount}
+            <CommentUiStateProvider>
+                <section id="review" className="flex min-h-0 scroll-mt-20 flex-col overflow-hidden rounded-lg border">
+                    <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-muted/40 px-3 py-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                            <h2 className="shrink-0 text-sm font-medium">
+                                Files changed
+                                {fileCount !== null ? (
+                                    <span className="ml-2 text-xs font-normal text-muted-foreground tabular-nums">
+                                        {fileCount}
+                                    </span>
+                                ) : null}
+                            </h2>
+                            {fileCount !== null && reviewedFiles.length > 0 ? (
+                                <ViewedProgress viewed={viewedCount} total={reviewedFiles.length} />
+                            ) : null}
+                            <CommitRangePicker
+                                commits={commits.items}
+                                baseSha={baseSha}
+                                range={commitRange}
+                                disabled={commits.status !== "ready"}
+                                onChange={onCommitRangeChange}
+                            />
+                            {selectionDiffStats ? (
+                                <span
+                                    className="flex shrink-0 items-center gap-1 text-xs tabular-nums"
+                                    aria-label={`${selectionDiffStats.additions} additions, ${selectionDiffStats.deletions} deletions`}
+                                >
+                                    <span className="text-emerald-600 dark:text-emerald-400">
+                                        +{selectionDiffStats.additions}
+                                    </span>
+                                    <span className="text-red-600 dark:text-red-400">
+                                        −{selectionDiffStats.deletions}
+                                    </span>
+                                    <SelectionDiffStatBars
+                                        additions={selectionDiffStats.additions}
+                                        deletions={selectionDiffStats.deletions}
+                                    />
                                 </span>
                             ) : null}
-                        </h2>
-                        {fileCount !== null && reviewedFiles.length > 0 ? (
-                            <ViewedProgress viewed={viewedCount} total={reviewedFiles.length} />
-                        ) : null}
-                        <CommitRangePicker
-                            commits={commits.items}
-                            baseSha={baseSha}
-                            range={commitRange}
-                            disabled={commits.status !== "ready"}
-                            onChange={onCommitRangeChange}
-                        />
-                        {selectionDiffStats ? (
-                            <span
-                                className="flex shrink-0 items-center gap-1 text-xs tabular-nums"
-                                aria-label={`${selectionDiffStats.additions} additions, ${selectionDiffStats.deletions} deletions`}
-                            >
-                                <span className="text-emerald-600 dark:text-emerald-400">
-                                    +{selectionDiffStats.additions}
-                                </span>
-                                <span className="text-red-600 dark:text-red-400">−{selectionDiffStats.deletions}</span>
-                                <SelectionDiffStatBars
-                                    additions={selectionDiffStats.additions}
-                                    deletions={selectionDiffStats.deletions}
-                                />
-                            </span>
-                        ) : null}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                        <HelpTooltip
-                            label={
-                                preferences.fullWidth
-                                    ? "Constrain Files changed to the page width"
-                                    : "Expand Files changed to full viewport width"
-                            }
-                        >
-                            <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                className="h-7 gap-1.5 px-2 text-xs"
-                                aria-pressed={preferences.fullWidth}
-                                aria-label={preferences.fullWidth ? "Exit full width" : "Full width"}
-                                onClick={() => setPreferences({ fullWidth: !preferences.fullWidth })}
-                            >
-                                {preferences.fullWidth ? (
-                                    <Minimize2 className="size-3.5" aria-hidden="true" />
-                                ) : (
-                                    <Maximize2 className="size-3.5" aria-hidden="true" />
-                                )}
-                                <span className="hidden sm:inline">
-                                    {preferences.fullWidth ? "Exit full width" : "Full width"}
-                                </span>
-                            </Button>
-                        </HelpTooltip>
-                        <HelpTooltip
-                            label={preferences.showFileList ? "Hide file list for more review space" : "Show file list"}
-                        >
-                            <Button
-                                type="button"
-                                variant="ghost"
-                                size="sm"
-                                className="h-7 gap-1.5 px-2 text-xs"
-                                aria-pressed={preferences.showFileList}
-                                aria-label={preferences.showFileList ? "Hide file list" : "Show file list"}
-                                onClick={() => setPreferences({ showFileList: !preferences.showFileList })}
-                            >
-                                <span className="relative size-3.5">
-                                    <PanelLeftClose
-                                        className={cn(
-                                            "absolute inset-0 size-3.5 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none",
-                                            preferences.showFileList ? "scale-100 opacity-100" : "scale-75 opacity-0",
-                                        )}
-                                        aria-hidden="true"
-                                    />
-                                    <PanelLeftOpen
-                                        className={cn(
-                                            "absolute inset-0 size-3.5 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none",
-                                            preferences.showFileList ? "scale-75 opacity-0" : "scale-100 opacity-100",
-                                        )}
-                                        aria-hidden="true"
-                                    />
-                                </span>
-                                <span className="hidden sm:inline">
-                                    {preferences.showFileList ? "Hide files" : "Files"}
-                                </span>
-                            </Button>
-                        </HelpTooltip>
-                        <HelpTooltip label="Reload the changed-files list from GitHub">
-                            <Button
-                                variant="ghost"
-                                size="sm"
-                                className="h-7 px-2 text-xs"
-                                disabled={isolatingRange ? rangeFilesStatus === "loading" : files.refreshing}
-                                onClick={() => {
-                                    if (commitRange.mode === "range") {
-                                        onCommitRangeChange({ ...commitRange });
-                                        return;
-                                    }
-                                    void notifyAction(() => refreshFiles(), {
-                                        loading: "Refreshing files…",
-                                        success: "File list refreshed",
-                                        error: "Could not refresh files.",
-                                    });
-                                }}
-                            >
-                                <RefreshCw
-                                    className={cn(
-                                        "size-3.5",
-                                        (isolatingRange ? rangeFilesStatus === "loading" : files.refreshing) &&
-                                            "animate-spin",
-                                    )}
-                                />
-                                Refresh
-                            </Button>
-                        </HelpTooltip>
-                        <ReviewChangesMenu repository={repository} number={number} />
-                        <DiffSettingsMenu preferences={preferences} onChange={setPreferences} />
-                    </div>
-                </header>
-
-                {filesError ? <p className="border-b px-3 py-2 text-sm text-destructive">{filesError}</p> : null}
-
-                <div className="flex min-h-0 h-[min(70svh,52rem)] flex-col md:flex-row">
-                    <aside
-                        className={cn(
-                            "relative min-h-0 shrink-0 overflow-hidden border-border",
-                            "max-md:border-b max-md:transition-[max-height,opacity,border-color] max-md:duration-300 max-md:ease-[cubic-bezier(0.32,0.72,0,1)]",
-                            !resizingFileList &&
-                                "md:transition-[width,opacity,border-color] md:duration-300 md:ease-[cubic-bezier(0.32,0.72,0,1)]",
-                            "motion-reduce:transition-none",
-                            preferences.showFileList
-                                ? "max-md:max-h-48 max-md:w-full max-md:opacity-100 md:w-[var(--file-list-width)] md:opacity-100 md:border-r"
-                                : "max-md:max-h-0 max-md:border-b-transparent max-md:opacity-0 md:w-0 md:border-r-transparent md:opacity-0",
-                        )}
-                        style={
-                            {
-                                ["--file-list-width" as string]: `${fileListWidth}px`,
-                            } as CSSProperties
-                        }
-                        aria-hidden={!preferences.showFileList}
-                        inert={!preferences.showFileList ? true : undefined}
-                    >
-                        <div className="h-full max-md:max-h-48 md:w-full">
-                            <FileList
-                                files={reviewedFiles}
-                                hiddenTestFileCount={filesItems.length - reviewedFiles.length}
-                                hideTestFiles={preferences.hideTestFiles}
-                                onHideTestFilesChange={(hideTestFiles) => setPreferences({ hideTestFiles })}
-                                status={filesStatus}
-                                selectedPath={fileListSelectedPath}
-                                scrollSelectionIntoView={scrollFileListToSelection}
-                                viewedMarks={viewedMarks}
-                                headSha={headSha}
-                                pendingPaths={new Set(draft.comments.map((comment) => comment.path))}
-                                layout={preferences.fileListLayout}
-                                onLayoutChange={(fileListLayout) => setPreferences({ fileListLayout })}
-                                onSelect={selectFile}
-                            />
                         </div>
-                        {preferences.showFileList ? (
-                            <FileListResizeHandle
-                                width={fileListWidth}
-                                onChange={(next) => setPreferences({ fileListWidth: next })}
-                                onDraggingChange={setResizingFileList}
-                            />
-                        ) : null}
-                    </aside>
-                    <div className="flex min-h-0 min-w-0 flex-1 flex-col p-2 transition-[padding] duration-300 ease-out motion-reduce:transition-none">
-                        {showFileDiff && selectedPath ? (
-                            needsLargeConfirm && selectedFile ? (
-                                <LargeDiffConfirmPanel file={selectedFile} onLoad={confirmLargeFileLoad} />
-                            ) : (
-                                <Suspense fallback={<DiffLoadingSkeleton path={selectedPath} />}>
-                                    <FileDiffViewer
-                                        key={selectedPath}
-                                        path={selectedPath}
-                                        file={selectedFile}
-                                        diff={displayDiff}
-                                        isLoading={diffPending}
-                                        error={activeDiffError}
-                                        pendingComments={pendingOnFile}
-                                        hasPendingReview={draft.comments.length > 0}
-                                        threads={threadsOnFile}
-                                        viewerLogin={viewer?.login ?? null}
-                                        viewerAvatarUrl={viewer?.avatarUrl ?? null}
-                                        minimizeComments={preferences.minimizeComments}
-                                        disabled={draft.stale}
-                                        repository={repository}
-                                        number={number}
-                                        canApplySuggestions={page.detail?.state === "open" && !isolatingRange}
-                                        mentionUsers={mentionUsers}
-                                        layout={preferences.layout}
-                                        splitView={preferences.splitView}
-                                        splitRatio={preferences.splitRatio}
-                                        onSplitViewChange={(splitView) => setPreferences({ splitView })}
-                                        onSplitRatioChange={(splitRatio) => setPreferences({ splitRatio })}
-                                        hideWhitespace={preferences.hideWhitespace}
-                                        compactLineHeight={preferences.compactLineHeight}
-                                        wrapLines={preferences.wrapLines}
-                                        viewed={selectedViewState === "viewed"}
-                                        onViewedChange={(viewed) => setPathViewed(selectedPath, viewed)}
-                                        previewBaseUrl={
-                                            page.detail
-                                                ? `https://github.com/${page.detail.repository}/blob/${page.detail.headRefName}/`
-                                                : `https://github.com/${repository}/`
+                        <div className="flex shrink-0 items-center gap-2">
+                            <HelpTooltip
+                                label={
+                                    preferences.fullWidth
+                                        ? "Constrain Files changed to the page width"
+                                        : "Expand Files changed to full viewport width"
+                                }
+                            >
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 gap-1.5 px-2 text-xs"
+                                    aria-pressed={preferences.fullWidth}
+                                    aria-label={preferences.fullWidth ? "Exit full width" : "Full width"}
+                                    onClick={() => setPreferences({ fullWidth: !preferences.fullWidth })}
+                                >
+                                    {preferences.fullWidth ? (
+                                        <Minimize2 className="size-3.5" aria-hidden="true" />
+                                    ) : (
+                                        <Maximize2 className="size-3.5" aria-hidden="true" />
+                                    )}
+                                    <span className="hidden sm:inline">
+                                        {preferences.fullWidth ? "Exit full width" : "Full width"}
+                                    </span>
+                                </Button>
+                            </HelpTooltip>
+                            <HelpTooltip
+                                label={
+                                    preferences.showFileList ? "Hide file list for more review space" : "Show file list"
+                                }
+                            >
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 gap-1.5 px-2 text-xs"
+                                    aria-pressed={preferences.showFileList}
+                                    aria-label={preferences.showFileList ? "Hide file list" : "Show file list"}
+                                    onClick={() => setPreferences({ showFileList: !preferences.showFileList })}
+                                >
+                                    <span className="relative size-3.5">
+                                        <PanelLeftClose
+                                            className={cn(
+                                                "absolute inset-0 size-3.5 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none",
+                                                preferences.showFileList
+                                                    ? "scale-100 opacity-100"
+                                                    : "scale-75 opacity-0",
+                                            )}
+                                            aria-hidden="true"
+                                        />
+                                        <PanelLeftOpen
+                                            className={cn(
+                                                "absolute inset-0 size-3.5 transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none",
+                                                preferences.showFileList
+                                                    ? "scale-75 opacity-0"
+                                                    : "scale-100 opacity-100",
+                                            )}
+                                            aria-hidden="true"
+                                        />
+                                    </span>
+                                    <span className="hidden sm:inline">
+                                        {preferences.showFileList ? "Hide files" : "Files"}
+                                    </span>
+                                </Button>
+                            </HelpTooltip>
+                            <HelpTooltip label="Reload the changed-files list from GitHub">
+                                <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs"
+                                    disabled={isolatingRange ? rangeFilesStatus === "loading" : files.refreshing}
+                                    onClick={() => {
+                                        if (commitRange.mode === "range") {
+                                            onCommitRangeChange({ ...commitRange });
+                                            return;
                                         }
-                                        onLoadAnyway={() =>
-                                            void notifyAction(() => loadSelectedFileForce(), {
-                                                loading: "Loading file…",
-                                                success: "File loaded",
-                                                error: "Could not load the file.",
-                                            })
-                                        }
-                                        onAddComment={(target, body) => {
-                                            void notifyOptimistic(
-                                                () =>
-                                                    session.addPendingComment(repository, number, {
-                                                        path: target.path,
-                                                        line: target.line,
-                                                        side: target.side,
-                                                        body,
-                                                    }),
-                                                {
-                                                    error: "Could not stage the comment.",
-                                                    pullRequest: `${repository}#${number}`,
-                                                    copyText: body,
-                                                },
-                                            );
-                                        }}
-                                        onAddSingleComment={(target, body) => {
-                                            void notifyOptimistic(
-                                                () =>
-                                                    session.addSingleLineComment(repository, number, {
-                                                        path: target.path,
-                                                        line: target.line,
-                                                        side: target.side,
-                                                        body,
-                                                    }),
-                                                {
-                                                    error: "Could not post the comment.",
-                                                    pullRequest: `${repository}#${number}`,
-                                                    copyText: body,
-                                                },
-                                            );
-                                        }}
-                                        onRemovePending={async (commentId) => {
-                                            await session.removePendingComment(repository, number, commentId);
-                                        }}
-                                        onUpdatePending={async (commentId, body) => {
-                                            await session.updatePendingComment(repository, number, commentId, body);
-                                        }}
-                                        onReplyToThread={async (threadId, body) => {
-                                            await session.replyToReviewThread(repository, number, threadId, body);
-                                        }}
+                                        void notifyAction(() => refreshFiles(), {
+                                            loading: "Refreshing files…",
+                                            success: "File list refreshed",
+                                            error: "Could not refresh files.",
+                                        });
+                                    }}
+                                >
+                                    <RefreshCw
+                                        className={cn(
+                                            "size-3.5",
+                                            (isolatingRange ? rangeFilesStatus === "loading" : files.refreshing) &&
+                                                "animate-spin",
+                                        )}
                                     />
-                                </Suspense>
-                            )
-                        ) : allViewed ? (
-                            <AllFilesViewedPanel />
-                        ) : (
-                            <p className="p-6 text-sm text-muted-foreground">Select a file to review its diff.</p>
-                        )}
-                    </div>
-                </div>
+                                    Refresh
+                                </Button>
+                            </HelpTooltip>
+                            <ReviewChangesMenu repository={repository} number={number} />
+                            <DiffSettingsMenu preferences={preferences} onChange={setPreferences} />
+                        </div>
+                    </header>
 
-                {draft.comments.length > 0 || draft.stale ? (
-                    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/30 px-3 py-2 text-xs">
-                        <p className="text-muted-foreground">
-                            {draft.stale
-                                ? "Draft is stale — open Review changes to discard or refresh."
-                                : `${draft.comments.length} pending comment${draft.comments.length === 1 ? "" : "s"} — submit from Review changes above.`}
-                        </p>
+                    {filesError ? <p className="border-b px-3 py-2 text-sm text-destructive">{filesError}</p> : null}
+                    {draft.stale && !isolatingRange ? (
+                        <div
+                            role="status"
+                            className="flex flex-wrap items-center justify-between gap-2 border-b bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
+                        >
+                            <p>
+                                New commits were pushed since you started your pending review. You can keep commenting
+                                and submit it; comments on lines that changed will show as outdated.
+                            </p>
+                            <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-7"
+                                disabled={discardingDraft}
+                                onClick={() => void discardStaleDraft()}
+                            >
+                                Discard pending review
+                            </Button>
+                        </div>
+                    ) : null}
+
+                    <div className="flex min-h-0 h-[min(70svh,52rem)] flex-col md:flex-row">
+                        <aside
+                            className={cn(
+                                "relative min-h-0 shrink-0 overflow-hidden border-border",
+                                "max-md:border-b max-md:transition-[max-height,opacity,border-color] max-md:duration-300 max-md:ease-[cubic-bezier(0.32,0.72,0,1)]",
+                                !resizingFileList &&
+                                    "md:transition-[width,opacity,border-color] md:duration-300 md:ease-[cubic-bezier(0.32,0.72,0,1)]",
+                                "motion-reduce:transition-none",
+                                preferences.showFileList
+                                    ? "max-md:max-h-48 max-md:w-full max-md:opacity-100 md:w-[var(--file-list-width)] md:opacity-100 md:border-r"
+                                    : "max-md:max-h-0 max-md:border-b-transparent max-md:opacity-0 md:w-0 md:border-r-transparent md:opacity-0",
+                            )}
+                            style={
+                                {
+                                    ["--file-list-width" as string]: `${fileListWidth}px`,
+                                } as CSSProperties
+                            }
+                            aria-hidden={!preferences.showFileList}
+                            inert={!preferences.showFileList ? true : undefined}
+                        >
+                            <div className="h-full max-md:max-h-48 md:w-full">
+                                <FileList
+                                    files={reviewedFiles}
+                                    hiddenTestFileCount={filesItems.length - reviewedFiles.length}
+                                    hideTestFiles={preferences.hideTestFiles}
+                                    onHideTestFilesChange={(hideTestFiles) => setPreferences({ hideTestFiles })}
+                                    status={filesStatus}
+                                    selectedPath={fileListSelectedPath}
+                                    scrollSelectionIntoView={scrollFileListToSelection}
+                                    viewedMarks={viewedMarks}
+                                    headSha={headSha}
+                                    pendingPaths={
+                                        new Set([
+                                            ...draft.comments.map((comment) => comment.path),
+                                            ...Object.entries(lineDrafts).flatMap(([path, drafts]) =>
+                                                drafts.some((entry) => entry.body.trim()) ? [path] : [],
+                                            ),
+                                        ])
+                                    }
+                                    layout={preferences.fileListLayout}
+                                    onLayoutChange={(fileListLayout) => setPreferences({ fileListLayout })}
+                                    onSelect={selectFile}
+                                />
+                            </div>
+                            {preferences.showFileList ? (
+                                <FileListResizeHandle
+                                    width={fileListWidth}
+                                    onChange={(next) => setPreferences({ fileListWidth: next })}
+                                    onDraggingChange={setResizingFileList}
+                                />
+                            ) : null}
+                        </aside>
+                        <div className="flex min-h-0 min-w-0 flex-1 flex-col p-2 transition-[padding] duration-300 ease-out motion-reduce:transition-none">
+                            {showFileDiff && selectedPath ? (
+                                needsLargeConfirm && selectedFile ? (
+                                    <LargeDiffConfirmPanel file={selectedFile} onLoad={confirmLargeFileLoad} />
+                                ) : (
+                                    <Suspense fallback={<DiffLoadingSkeleton path={selectedPath} />}>
+                                        <FileDiffViewer
+                                            key={selectedPath}
+                                            path={selectedPath}
+                                            file={selectedFile}
+                                            diff={displayDiff}
+                                            isLoading={diffPending}
+                                            error={activeDiffError}
+                                            pendingComments={pendingOnFile}
+                                            hasPendingReview={draft.hasPendingReview}
+                                            threads={threadsOnFile}
+                                            viewerLogin={viewer?.login ?? null}
+                                            viewerAvatarUrl={viewer?.avatarUrl ?? null}
+                                            minimizeComments={preferences.minimizeComments}
+                                            commentBlockedReason={commentBlockedReason}
+                                            drafts={lineDrafts[selectedPath] ?? NO_DRAFTS}
+                                            onDraftsChange={(next) =>
+                                                setLineDrafts((current) => ({ ...current, [selectedPath]: next }))
+                                            }
+                                            repository={repository}
+                                            number={number}
+                                            canApplySuggestions={page.detail?.state === "open" && !isolatingRange}
+                                            mentionUsers={mentionUsers}
+                                            layout={preferences.layout}
+                                            splitView={preferences.splitView}
+                                            splitRatio={preferences.splitRatio}
+                                            onSplitViewChange={(splitView) => setPreferences({ splitView })}
+                                            onSplitRatioChange={(splitRatio) => setPreferences({ splitRatio })}
+                                            hideWhitespace={preferences.hideWhitespace}
+                                            compactLineHeight={preferences.compactLineHeight}
+                                            wrapLines={preferences.wrapLines}
+                                            viewed={selectedViewState === "viewed"}
+                                            onViewedChange={(viewed) => setPathViewed(selectedPath, viewed)}
+                                            previewBaseUrl={
+                                                page.detail
+                                                    ? `https://github.com/${page.detail.repository}/blob/${page.detail.headRefName}/`
+                                                    : `https://github.com/${repository}/`
+                                            }
+                                            onLoadAnyway={() =>
+                                                void notifyAction(() => loadSelectedFileForce(), {
+                                                    loading: "Loading file…",
+                                                    success: "File loaded",
+                                                    error: "Could not load the file.",
+                                                })
+                                            }
+                                            onAddComment={(target, body) => {
+                                                void notifyOptimistic(
+                                                    () =>
+                                                        session.addPendingComment(repository, number, {
+                                                            path: target.path,
+                                                            line: target.line,
+                                                            side: target.side,
+                                                            ...rangeStart(target),
+                                                            body,
+                                                        }),
+                                                    {
+                                                        error: "Could not stage the comment.",
+                                                        pullRequest: `${repository}#${number}`,
+                                                        copyText: body,
+                                                    },
+                                                );
+                                            }}
+                                            onAddSingleComment={(target, body) => {
+                                                void notifyOptimistic(
+                                                    () =>
+                                                        session.addSingleLineComment(repository, number, {
+                                                            path: target.path,
+                                                            line: target.line,
+                                                            side: target.side,
+                                                            ...rangeStart(target),
+                                                            body,
+                                                        }),
+                                                    {
+                                                        error: "Could not post the comment.",
+                                                        pullRequest: `${repository}#${number}`,
+                                                        copyText: body,
+                                                    },
+                                                );
+                                            }}
+                                            onRemovePending={async (commentId) => {
+                                                await session.removePendingComment(repository, number, commentId);
+                                            }}
+                                            onUpdatePending={async (commentId, body) => {
+                                                await session.updatePendingComment(repository, number, commentId, body);
+                                            }}
+                                            onReplyToThread={async (threadId, body) => {
+                                                await session.replyToReviewThread(repository, number, threadId, body);
+                                            }}
+                                        />
+                                    </Suspense>
+                                )
+                            ) : allViewed ? (
+                                <AllFilesViewedPanel />
+                            ) : (
+                                <p className="p-6 text-sm text-muted-foreground">Select a file to review its diff.</p>
+                            )}
+                        </div>
                     </div>
-                ) : null}
-            </section>
+
+                    {draft.comments.length > 0 || draft.stale ? (
+                        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t bg-muted/30 px-3 py-2 text-xs">
+                            <p className="text-muted-foreground">
+                                {draft.stale
+                                    ? `${draft.comments.length} pending comment${draft.comments.length === 1 ? "" : "s"}, started before the latest push — submit from Review changes above.`
+                                    : `${draft.comments.length} pending comment${draft.comments.length === 1 ? "" : "s"} — submit from Review changes above.`}
+                            </p>
+                        </div>
+                    ) : null}
+                </section>
+            </CommentUiStateProvider>
         </div>
     );
+}
+
+const NO_DRAFTS: Array<LineDraft> = [];
+
+function rangeStart(target: LineDraft["target"]) {
+    return target.startLine === undefined ? {} : { startLine: target.startLine, startSide: target.side };
 }
 
 function AllFilesViewedPanel() {

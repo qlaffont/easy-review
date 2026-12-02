@@ -1,7 +1,7 @@
 import { QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 
-import { invalidatePullRequestForManualRefresh, pullRequestHeadMoved } from "#/lib/query/invalidate.ts";
+import { invalidatePullRequestForManualRefresh, reloadPullRequestIfHeadMoved } from "#/lib/query/invalidate.ts";
 import { queryKeys } from "#/lib/query/query-keys.ts";
 import { pullRequestKey } from "#/lib/session/session.ts";
 import { createTestQueryClient } from "#/lib/session/testing/test-query-client.ts";
@@ -41,22 +41,26 @@ describe("invalidatePullRequestForManualRefresh", () => {
     });
 });
 
-describe("pullRequestHeadMoved", () => {
-    const head = (key: string, headSha: string) => ({ key, headSha });
+describe("reloadPullRequestIfHeadMoved", () => {
+    it("only notes the first head, then drops cached diffs when a push moves it, even across remounts", () => {
+        const queryClient = createTestQueryClient();
+        const key = pullRequestKey("acme/api", 1);
+        const diffKey = queryKeys.pullRequest.diff(key, "src/a.ts");
+        queryClient.setQueryData(diffKey, { diff: "at aaa" });
 
-    it("stays quiet on the first read of a pull request", () => {
-        expect(pullRequestHeadMoved(null, head("acme/api#1", "aaa"))).toBe(false);
+        expect(reloadPullRequestIfHeadMoved(queryClient, "acme/api", 1, "aaa")).toBe(false);
+        expect(reloadPullRequestIfHeadMoved(queryClient, "acme/api", 1, "aaa")).toBe(false);
+        expect(queryClient.getQueryData(diffKey)).toEqual({ diff: "at aaa" });
+
+        // A new mount of the page reads the same client: the push since the last visit still counts.
+        expect(reloadPullRequestIfHeadMoved(queryClient, "acme/api", 1, "bbb")).toBe(true);
+        expect(queryClient.getQueryData(diffKey)).toBeUndefined();
     });
 
-    it("stays quiet while the head is unchanged", () => {
-        expect(pullRequestHeadMoved(head("acme/api#1", "aaa"), head("acme/api#1", "aaa"))).toBe(false);
-    });
+    it("does not mistake another pull request for a push", () => {
+        const queryClient = createTestQueryClient();
+        reloadPullRequestIfHeadMoved(queryClient, "acme/api", 1, "aaa");
 
-    it("reports a push to the same pull request", () => {
-        expect(pullRequestHeadMoved(head("acme/api#1", "aaa"), head("acme/api#1", "bbb"))).toBe(true);
-    });
-
-    it("does not mistake navigating to another pull request for a push", () => {
-        expect(pullRequestHeadMoved(head("acme/api#1", "aaa"), head("acme/api#2", "bbb"))).toBe(false);
+        expect(reloadPullRequestIfHeadMoved(queryClient, "acme/api", 2, "bbb")).toBe(false);
     });
 });

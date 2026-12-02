@@ -174,7 +174,7 @@ export function ReviewChangesMenu({ repository, number }: { repository: string; 
     }
 
     function submit(action: () => Promise<void>, messages: { loading: string; success: string; error: string }) {
-        if (busyRef.current || draft.stale) {
+        if (busyRef.current) {
             return;
         }
 
@@ -260,27 +260,27 @@ export function ReviewChangesMenu({ repository, number }: { repository: string; 
                 <div className="flex flex-col gap-3 p-4">
                     {draft.stale ? (
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-600/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-900 dark:text-amber-100">
-                            <p>The pull request head moved. This draft no longer matches the tip.</p>
+                            <p>
+                                New commits were pushed since you started this review. You can still submit it; comments
+                                on lines that changed will show as outdated.
+                            </p>
                             <Button
                                 size="sm"
                                 variant="outline"
                                 onClick={() =>
                                     void notifyAction(() => session.discardReviewDraft(repository, number), {
-                                        loading: "Discarding draft…",
-                                        success: "Draft discarded",
-                                        error: "Could not discard the draft.",
+                                        loading: "Discarding pending review…",
+                                        success: "Pending review discarded",
+                                        error: "Could not discard the pending review.",
                                     })
                                 }
                             >
-                                Discard draft
+                                Discard review
                             </Button>
                         </div>
                     ) : null}
 
-                    <fieldset
-                        disabled={draft.stale}
-                        className="group/review @container flex min-w-0 flex-col gap-2 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
+                    <fieldset className="group/review @container flex min-w-0 flex-col gap-2 disabled:cursor-not-allowed disabled:opacity-60">
                         <legend className="text-sm font-medium">Finish your review</legend>
                         <ul className="grid grid-cols-1 gap-2 @lg:grid-cols-3">
                             {EVENTS.map((entry) => (
@@ -313,7 +313,6 @@ export function ReviewChangesMenu({ repository, number }: { repository: string; 
 
                     <MarkdownComposer
                         value={draft.body}
-                        disabled={draft.stale}
                         rows={4}
                         placeholder="Leave a comment — @mention or / for commands"
                         previewBaseUrl={blobBase}
@@ -369,12 +368,7 @@ export function ReviewChangesMenu({ repository, number }: { repository: string; 
 
                     <div className="flex flex-wrap items-center justify-end gap-2">
                         {unresolvedCount > 0 ? (
-                            <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={draft.stale || submitting}
-                                onClick={resolveAllThreads}
-                            >
+                            <Button size="sm" variant="outline" disabled={submitting} onClick={resolveAllThreads}>
                                 Resolve all threads
                             </Button>
                         ) : null}
@@ -383,14 +377,14 @@ export function ReviewChangesMenu({ repository, number }: { repository: string; 
                                 method={activeMergeMethod}
                                 options={mergeOptions}
                                 blockedReason={mergeBlockedReason}
-                                disabled={draft.stale || submitting}
+                                disabled={submitting}
                                 onSelectMethod={setMergeMethod}
                                 onSubmit={handleApproveAndMerge}
                             />
                         ) : null}
                         <Button
                             size="sm"
-                            disabled={draft.stale || submitting}
+                            disabled={submitting}
                             className="bg-[#1f883d] text-white hover:bg-[#1a7f37] dark:bg-[#238636] dark:hover:bg-[#2ea043]"
                             onClick={() => void handleSubmit()}
                         >

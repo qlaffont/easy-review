@@ -1,10 +1,10 @@
 import { ChevronDown, ChevronRight, Pencil, Trash2 } from "lucide-react";
-import { useState } from "react";
 
 import type { MentionCandidate } from "#/components/pr/composer-autocomplete.tsx";
 import type { DiffSide, PendingLineComment, ReviewThread } from "#/lib/session/types.ts";
 
 import { CommentActionsMenu, CommentSendingLabel, quoteMarkdown } from "#/components/pr/comment-actions.tsx";
+import { useCommentUiState } from "#/components/pr/comment-ui-state.tsx";
 import { suggestionOriginalFromHunk } from "#/components/pr/diff-hunk-preview.tsx";
 import { EditableCommentBody } from "#/components/pr/editable-comment-body.tsx";
 import { MarkdownComposer } from "#/components/pr/markdown-composer.tsx";
@@ -36,10 +36,14 @@ export function InlineDiffComments({
     onRemovePending,
     onUpdatePending,
     onReply,
+    textForRange,
 }: {
     side: DiffSide;
+    /** 0 for threads that are not on a line of the diff (file comments, outdated). */
     line: number;
     lineText: string;
+    /** Text of lines `start`–`end` on `side`, for multi-line suggestions. */
+    textForRange?: (side: DiffSide, start: number, end: number) => string;
     pending: Array<PendingLineComment>;
     threads: Array<ReviewThread>;
     viewerLogin: string | null;
@@ -60,20 +64,27 @@ export function InlineDiffComments({
         return null;
     }
 
-    const label = `Comment on line ${side === "RIGHT" ? "R" : "L"}${line}`;
-
     return (
         <div className="border-y border-border/70 bg-muted px-3 py-2 font-sans text-sm">
             <div className="flex flex-col gap-2">
                 {pending.map((comment) => (
                     <PendingCommentCard
                         key={comment.id}
-                        label={label}
+                        label={
+                            line === 0 || comment.outdated
+                                ? `Outdated comment on line ${comment.line}`
+                                : commentLabel(side, line, comment.startLine)
+                        }
                         comment={comment}
                         viewerLogin={viewerLogin}
                         viewerAvatarUrl={viewerAvatarUrl}
                         previewBaseUrl={previewBaseUrl}
-                        suggestionOriginal={lineText}
+                        suggestionOriginal={
+                            comment.startLine != null && textForRange
+                                ? textForRange(side, comment.startLine, line)
+                                : lineText
+                        }
+                        suggestionStartLine={comment.startLine}
                         suggestionLine={line}
                         repository={repository}
                         number={number}
@@ -86,7 +97,13 @@ export function InlineDiffComments({
                 {threads.map((thread) => (
                     <ThreadCommentCard
                         key={thread.id}
-                        label={label}
+                        label={
+                            line === 0
+                                ? thread.isOutdated
+                                    ? `Outdated comment${thread.line === null ? "" : ` on line ${thread.line}`}`
+                                    : "Comment on file"
+                                : commentLabel(side, line, thread.startLine)
+                        }
                         thread={thread}
                         viewerLogin={viewerLogin}
                         previewBaseUrl={previewBaseUrl}
@@ -110,10 +127,17 @@ export function InlineDiffComments({
     );
 }
 
+function commentLabel(side: DiffSide, line: number, startLine: number | null | undefined): string {
+    const prefix = side === "RIGHT" ? "R" : "L";
+    return startLine != null && startLine !== line
+        ? `Comment on lines ${prefix}${startLine}–${prefix}${line}`
+        : `Comment on line ${prefix}${line}`;
+}
+
 /** Open/closed state of a comment card, reset whenever the Minimize comments preference changes. */
-function useCardOpen(openByDefault: boolean, minimized: boolean) {
-    const [open, setOpen] = useState(openByDefault && !minimized);
-    const [appliedMinimized, setAppliedMinimized] = useState(minimized);
+function useCardOpen(key: string, openByDefault: boolean, minimized: boolean) {
+    const [open, setOpen] = useCommentUiState(`${key}:open`, openByDefault && !minimized);
+    const [appliedMinimized, setAppliedMinimized] = useCommentUiState(`${key}:minimized`, minimized);
     if (appliedMinimized !== minimized) {
         setAppliedMinimized(minimized);
         setOpen(openByDefault && !minimized);
@@ -130,6 +154,7 @@ function PendingCommentCard({
     repository,
     number,
     suggestionOriginal,
+    suggestionStartLine,
     suggestionLine,
     disabled,
     minimized,
@@ -144,15 +169,17 @@ function PendingCommentCard({
     repository: string;
     number: number;
     suggestionOriginal: string;
+    suggestionStartLine: number | null | undefined;
     suggestionLine: number;
     disabled?: boolean;
     minimized: boolean;
     onRemove: () => Promise<void>;
     onUpdate: (body: string) => Promise<void>;
 }) {
-    const [open, setOpen] = useCardOpen(true, minimized);
-    const [editing, setEditing] = useState(false);
-    const [draft, setDraft] = useState(comment.body);
+    const stateKey = `pending:${comment.id}`;
+    const [open, setOpen] = useCardOpen(stateKey, true, minimized);
+    const [editing, setEditing] = useCommentUiState(`${stateKey}:editing`, false);
+    const [draft, setDraft] = useCommentUiState(`${stateKey}:draft`, comment.body);
     const pullRequest = `${repository}#${number}`;
     const author = viewerLogin ?? "you";
 
@@ -222,6 +249,10 @@ function PendingCommentCard({
                                 onChange={setDraft}
                                 rows={4}
                                 disabled={disabled}
+                                onEscapeKey={() => {
+                                    setDraft(comment.body);
+                                    setEditing(false);
+                                }}
                                 previewBaseUrl={previewBaseUrl}
                                 repository={repository}
                                 pullRequestNumber={number}
@@ -265,6 +296,7 @@ function PendingCommentCard({
                                 source={comment.body}
                                 baseUrl={previewBaseUrl}
                                 suggestionOriginal={suggestionOriginal}
+                                suggestionStartLine={suggestionStartLine ?? null}
                                 suggestionLine={suggestionLine}
                             />
                         )}
@@ -307,9 +339,10 @@ function ThreadCommentCard({
     onReply: (body: string) => Promise<void>;
 }) {
     const session = useSession();
-    const [open, setOpen] = useCardOpen(!thread.isResolved, minimized);
-    const [replyOpen, setReplyOpen] = useState(false);
-    const [reply, setReply] = useState("");
+    const stateKey = `thread:${thread.id}`;
+    const [open, setOpen] = useCardOpen(stateKey, !thread.isResolved, minimized);
+    const [replyOpen, setReplyOpen] = useCommentUiState(`${stateKey}:replyOpen`, false);
+    const [reply, setReply] = useCommentUiState(`${stateKey}:reply`, "");
     const root = thread.comments[0];
     const threadSending = isThreadSending(thread);
     const pullRequest = `${repository}#${number}`;
@@ -413,6 +446,11 @@ function ThreadCommentCard({
                                     mentionUsers={mentionUsers}
                                     pullRequestNumber={number}
                                     onSubmitKey={sendReply}
+                                    onEscapeKey={() => {
+                                        if (!reply.trim()) {
+                                            setReplyOpen(false);
+                                        }
+                                    }}
                                     footer={
                                         <>
                                             <Button
@@ -505,7 +543,7 @@ function ReviewThreadInlineComment({
     onQuote: (body: string) => void;
 }) {
     const session = useSession();
-    const [editing, setEditing] = useState(false);
+    const [editing, setEditing] = useCommentUiState(`comment:${comment.id}:editing`, false);
     const isAuthor = viewerLogin !== null && comment.author === viewerLogin;
 
     return (
@@ -544,6 +582,7 @@ function ReviewThreadInlineComment({
                     canEdit={isAuthor && !comment.sending}
                     editing={editing}
                     onEditingChange={setEditing}
+                    draftKey={`comment:${comment.id}:draft`}
                     onSave={(body) => session.updateReviewComment(repository, number, comment.id, body)}
                     markdownProps={{
                         suggestionOriginal,

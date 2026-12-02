@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { DiffLine, PendingLineComment } from "#/lib/session/types.ts";
+import type { DiffLine, PendingLineComment, ReviewThread } from "#/lib/session/types.ts";
 
 import {
     buildVirtualRows,
@@ -38,7 +38,7 @@ function rows(overrides: Partial<Parameters<typeof buildVirtualRows>[0]> = {}): 
         splitView: "both",
         pendingComments: [],
         threads: [],
-        compose: null,
+        composers: [],
         ...overrides,
     });
 }
@@ -105,7 +105,28 @@ describe("buildVirtualRows", () => {
 
     it("places the composer under its line", () => {
         const compose = { path: "a.ts", side: "RIGHT" as const, line: 4, text: "new 4" };
-        expect(rows({ compose }).map(describeRow).at(-1)).toBe("compose RIGHT4");
+        expect(
+            rows({ composers: [compose] })
+                .map(describeRow)
+                .at(-1),
+        ).toBe("compose RIGHT4");
+    });
+
+    it("keeps several comment forms open at once", () => {
+        const composers = [
+            { path: "a.ts", side: "LEFT" as const, line: 2, text: "old 2" },
+            { path: "a.ts", side: "RIGHT" as const, line: 4, text: "new 4" },
+        ];
+        expect(
+            rows({ composers })
+                .map(describeRow)
+                .filter((row) => row.startsWith("compose")),
+        ).toEqual(["compose LEFT2", "compose RIGHT4"]);
+    });
+
+    it("lists threads without a line of the diff on top", () => {
+        const thread = { id: "t", path: "a.ts", line: null, side: null, comments: [{}] } as unknown as ReviewThread;
+        expect(describeRow(rows({ threads: [thread] })[0]!)).toBe("notes RIGHT0");
     });
 });
 

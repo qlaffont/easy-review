@@ -70,12 +70,32 @@ export async function invalidatePullRequestForManualRefresh(
     await queryClient.invalidateQueries({ queryKey: ["pullRequest", key], refetchType: "active" });
 }
 
-/** Which commit a loaded overview points at. */
-export type PullRequestHead = { key: string; headSha: string };
+/**
+ * Head each pull request's file list and diffs were last shown for. Kept per query client, not per
+ * component, so re-entering a pull request after a push still notices the move.
+ */
+const shownHeads = new WeakMap<QueryClient, Map<string, string>>();
 
-/** True when the same pull request now points at another commit — not when the page moved to another one. */
-export function pullRequestHeadMoved(previous: PullRequestHead | null, current: PullRequestHead): boolean {
-    return previous?.key === current.key && previous.headSha !== current.headSha;
+/**
+ * Note the head the overview now shows; when it moved since last noted, reload the file list and
+ * diffs together so they never pair with another commit's overview. The first sighting only notes it.
+ */
+export function reloadPullRequestIfHeadMoved(
+    queryClient: QueryClient,
+    repository: string,
+    number: number,
+    headSha: string,
+): boolean {
+    const key = pullRequestKey(repository, number);
+    const heads = shownHeads.get(queryClient) ?? new Map<string, string>();
+    shownHeads.set(queryClient, heads);
+    const previous = heads.get(key);
+    heads.set(key, headSha);
+    const moved = previous !== undefined && previous !== headSha;
+    if (moved) {
+        void invalidatePullRequestForManualRefresh(queryClient, repository, number);
+    }
+    return moved;
 }
 
 /** CI check poll — detail only (cheap vs files/threads/conversation). */

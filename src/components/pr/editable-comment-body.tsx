@@ -1,5 +1,6 @@
-import { useState, type ComponentProps } from "react";
+import { type ComponentProps } from "react";
 
+import { useCommentUiState } from "#/components/pr/comment-ui-state.tsx";
 import { MarkdownComposer } from "#/components/pr/markdown-composer.tsx";
 import { Markdown } from "#/components/pr/markdown.tsx";
 import { useMarkdownTaskToggle } from "#/components/pr/use-markdown-task-toggle.ts";
@@ -16,6 +17,8 @@ type EditableCommentBodyProps = {
     editing: boolean;
     onEditingChange: (editing: boolean) => void;
     markdownProps?: Omit<ComponentProps<typeof Markdown>, "source" | "baseUrl">;
+    /** Remembers the unsaved edit under this key (see CommentUiStateProvider). */
+    draftKey?: string;
 };
 
 export function EditableCommentBody({
@@ -28,8 +31,9 @@ export function EditableCommentBody({
     editing,
     onEditingChange,
     markdownProps,
+    draftKey,
 }: EditableCommentBodyProps) {
-    const [draft, setDraft] = useState(body);
+    const [draft, setDraft] = useCommentUiState(draftKey ?? null, body);
     const { source, onToggleTask } = useMarkdownTaskToggle(body, onSave);
 
     if (editing && canEdit) {

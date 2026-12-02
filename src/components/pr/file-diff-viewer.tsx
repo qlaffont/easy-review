@@ -1,5 +1,5 @@
 import { useHotkey } from "@tanstack/react-hotkeys";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
 import { diffWords } from "diff";
 import {
     ChevronDown,
@@ -9,6 +9,7 @@ import {
     FoldVertical,
     MessageSquare,
     PencilLine,
+    Plus,
     Search,
     UnfoldVertical,
     X,
@@ -23,6 +24,7 @@ import {
     useRef,
     useState,
     type CSSProperties,
+    type KeyboardEvent as ReactKeyboardEvent,
     type ReactNode,
     type RefObject,
 } from "react";
@@ -58,6 +60,7 @@ import { collectDiffSearchMatches, searchHighlightsForCell, type DiffSearchMatch
 import { clampSplitRatio, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MAX, SPLIT_RATIO_MIN } from "#/lib/diff-preferences.ts";
 import {
     buildVirtualRows,
+    lineTargetKey,
     virtualRowAnchorLineIndex,
     virtualRowIndexForLineIndex,
     virtualRowIndexForMatch,
@@ -96,10 +99,27 @@ const STUB_COPY: Record<FileStubReason, { title: string; body: string; canForce:
     },
 };
 
-type CanCommentOn = (target: LineTarget) => boolean;
+type CommentGate = {
+    /** Whether GitHub accepts a review comment on the line (inside the file's diff hunks). */
+    allows: (target: Pick<LineTarget, "side" | "line">) => boolean;
+    /** Why no new comment can be started right now, if so. */
+    blockedReason: string | null;
+};
 
-/** Whether GitHub accepts a review comment on a line of the open file (inside its diff hunks). */
-const CanCommentOnContext = createContext<CanCommentOn>(() => true);
+const CommentGateContext = createContext<CommentGate>({ allows: () => true, blockedReason: null });
+
+/** An inline comment being written; several can be open at once, like on GitHub. */
+export type LineDraft = { target: LineTarget; body: string };
+
+const OUTSIDE_DIFF_HINT = "GitHub only accepts comments on lines inside the diff. Expanded context can't be commented.";
+
+function splitTextLines(text: string | null | undefined): Array<string> {
+    if (!text) {
+        return [];
+    }
+    const parts = text.split("\n");
+    return text.endsWith("\n") ? parts.slice(0, -1) : parts;
+}
 
 export function FileDiffViewer({
     path,
@@ -112,7 +132,9 @@ export function FileDiffViewer({
     viewerLogin,
     viewerAvatarUrl,
     minimizeComments,
-    disabled,
+    commentBlockedReason,
+    drafts,
+    onDraftsChange,
     previewBaseUrl,
     repository,
     number,
@@ -146,7 +168,11 @@ export function FileDiffViewer({
     viewerLogin: string | null;
     viewerAvatarUrl: string | null;
     minimizeComments: boolean;
-    disabled?: boolean;
+    /** Set when new comments can't be started (commit-range view); shown on hover. */
+    commentBlockedReason: string | null;
+    /** Comment forms open on this file; kept by the parent so they survive switching files. */
+    drafts: ReadonlyArray<LineDraft>;
+    onDraftsChange: (drafts: Array<LineDraft>) => void;
     previewBaseUrl: string;
     repository: string;
     number: number;
@@ -171,8 +197,9 @@ export function FileDiffViewer({
     /** Any pending comment on the PR, not just this file: GitHub allows one pending review per PR. */
     hasPendingReview: boolean;
 }) {
-    const [compose, setCompose] = useState<LineTarget | null>(null);
-    const [draftBody, setDraftBody] = useState("");
+    const [focusKey, setFocusKey] = useState<string | null>(null);
+    /** Last clicked line, the start of a Shift+click range. */
+    const anchorRef = useRef<{ side: DiffSide; line: number; draftKey: string } | null>(null);
     const [showFullFile, setShowFullFile] = useState(false);
     const [searchOpen, setSearchOpen] = useState(false);
     const [searchQuery, setSearchQuery] = useState("");
@@ -182,24 +209,51 @@ export function FileDiffViewer({
         Record<string, { fromStart?: number; fromEnd?: number; all?: boolean }>
     >({});
 
-    const noteValue = draftBody ?? "";
     const effectiveShowFullFile = showFullFile;
     const resolvedDiff = diff?.path === path ? diff : null;
 
     useEffect(() => {
         setShowFullFile(false);
         setExpansions({});
-        setCompose(null);
         setSearchOpen(false);
         setSearchQuery("");
         setActiveMatchId(-1);
     }, [path, hideWhitespace]);
 
-    const commentableLines = file?.path === path ? file.commentableLines : undefined;
-    const canCommentOn = useCallback<CanCommentOn>(
-        (target) => isCommentableLine(commentableLines, target.side, target.line),
+    const fileForPath = file?.path === path ? file : null;
+    const commentableLines = fileForPath?.commentableLines;
+    const patch = fileForPath?.patch;
+    const allows = useCallback(
+        (target: Pick<LineTarget, "side" | "line">) => isCommentableLine(commentableLines, target.side, target.line),
         [commentableLines],
     );
+    const commentGate = useMemo<CommentGate>(
+        () => ({ allows, blockedReason: commentBlockedReason }),
+        [allows, commentBlockedReason],
+    );
+
+    const sideLines = useMemo(
+        () => ({
+            LEFT: splitTextLines(resolvedDiff?.beforeText),
+            RIGHT: splitTextLines(resolvedDiff?.afterText),
+        }),
+        [resolvedDiff?.beforeText, resolvedDiff?.afterText],
+    );
+    const textForRange = useCallback(
+        (side: DiffSide, start: number, end: number) => sideLines[side].slice(start - 1, end).join("\n"),
+        [sideLines],
+    );
+
+    // Lines carrying a comment stay visible even outside the default context (hide whitespace,
+    // collapsed context), so no thread or open form is ever hidden in a gap.
+    const pinnedKey = [
+        ...threads.flatMap((thread) => (thread.line !== null && thread.side ? [`${thread.side}:${thread.line}`] : [])),
+        ...pendingComments.flatMap((comment) => (comment.outdated ? [] : [`${comment.side}:${comment.line}`])),
+        ...drafts.map((draft) => lineTargetKey(draft.target)),
+    ]
+        .sort()
+        .join(",");
+    const pinned = useMemo(() => new Set(pinnedKey ? pinnedKey.split(",") : []), [pinnedKey]);
 
     const rendered = useMemo(() => {
         if (!resolvedDiff || resolvedDiff.stub || resolvedDiff.beforeText === null || resolvedDiff.afterText === null) {
@@ -210,8 +264,10 @@ export function FileDiffViewer({
             ignoreWhitespace: hideWhitespace,
             showFullFile: effectiveShowFullFile,
             expansions: effectiveShowFullFile ? {} : expansions,
+            patch,
+            pinned,
         });
-    }, [resolvedDiff, path, hideWhitespace, effectiveShowFullFile, expansions]);
+    }, [resolvedDiff, path, hideWhitespace, effectiveShowFullFile, expansions, patch, pinned]);
 
     const searchMatches = useMemo(
         () => (rendered?.lines ? collectDiffSearchMatches(rendered.lines, searchQuery, layout, splitView) : []),
@@ -249,19 +305,42 @@ export function FileDiffViewer({
         setActiveMatchId(searchMatches[nextIndex]!.id);
     }
 
-    useHotkey(
-        "Mod+F",
-        (event) => {
+    // ⌘F opens find-in-file only while the reviewer works in Files changed (virtualized rows defeat
+    // the browser's find); elsewhere on the page it stays the browser's.
+    const rootRef = useRef<HTMLDivElement>(null);
+    const searchOpenRef = useRef(searchOpen);
+    searchOpenRef.current = searchOpen;
+    useEffect(() => {
+        let lastPointerInside = false;
+        const area = () => rootRef.current?.closest("#review") ?? rootRef.current;
+        const onPointerDown = (event: PointerEvent) => {
+            lastPointerInside = event.target instanceof Node && Boolean(area()?.contains(event.target));
+        };
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (!(event.metaKey || event.ctrlKey) || event.altKey || event.key.toLowerCase() !== "f") {
+                return;
+            }
+            const active = document.activeElement;
+            const focusInside = active instanceof Node && active !== document.body && Boolean(area()?.contains(active));
+            const focusElsewhere = active instanceof Node && active !== document.body && !focusInside;
+            if (!focusInside && (focusElsewhere || !lastPointerInside)) {
+                return;
+            }
             event.preventDefault();
-            if (searchOpen) {
+            if (searchOpenRef.current) {
                 searchInputRef.current?.focus();
                 searchInputRef.current?.select();
                 return;
             }
             openSearch();
-        },
-        { ignoreInputs: false },
-    );
+        };
+        document.addEventListener("pointerdown", onPointerDown, true);
+        document.addEventListener("keydown", onKeyDown);
+        return () => {
+            document.removeEventListener("pointerdown", onPointerDown, true);
+            document.removeEventListener("keydown", onKeyDown);
+        };
+    }, []);
 
     useHotkey(
         "Escape",
@@ -270,39 +349,134 @@ export function FileDiffViewer({
                 closeSearch();
             }
         },
-        { enabled: searchOpen, ignoreInputs: false },
+        { enabled: searchOpen, ignoreInputs: true },
     );
-
-    useHotkey("Enter", () => stepSearchMatch(1), { enabled: searchOpen, ignoreInputs: true });
-    useHotkey("Shift+Enter", () => stepSearchMatch(-1), { enabled: searchOpen, ignoreInputs: true });
 
     const lineHeight = compactLineHeight ? COMPACT_LINE_HEIGHT : LINE_HEIGHT;
     const syntax = useFileSyntaxHighlight(path, diff?.beforeText, diff?.afterText);
 
-    function resetComposer() {
-        setCompose(null);
-        setDraftBody("");
+    function focusLineNumber(target: Pick<LineTarget, "side" | "line">) {
+        requestAnimationFrame(() => {
+            rootRef.current
+                ?.querySelector<HTMLElement>(`[data-line-number="${lineTargetKey(target)}"]`)
+                ?.focus({ preventScroll: true });
+        });
     }
 
-    function saveComment(mode: "stage" | "single") {
-        const body = noteValue.trim();
-        if (!compose || !body) {
+    function focusDraft(key: string) {
+        setFocusKey(key);
+        requestAnimationFrame(() => {
+            rootRef.current
+                ?.querySelector<HTMLTextAreaElement>(`[data-composer-key="${key}"] textarea`)
+                ?.focus({ preventScroll: true });
+        });
+    }
+
+    function canCommentRange(side: DiffSide, start: number, end: number): boolean {
+        for (let line = start; line <= end; line++) {
+            if (!allows({ side, line })) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Opens (or focuses) the comment form for a line or a range of lines. */
+    function openDraft(target: LineTarget, replacingKey?: string) {
+        const start = target.startLine ?? target.line;
+        if (!canCommentRange(target.side, start, target.line)) {
+            notifyError("GitHub only accepts a multi-line comment within one block of the diff.");
+            return;
+        }
+        const normalized: LineTarget = {
+            path,
+            side: target.side,
+            line: target.line,
+            text: textForRange(target.side, start, target.line) || target.text,
+            ...(start < target.line ? { startLine: start } : {}),
+        };
+        const key = lineTargetKey(normalized);
+        const existing = drafts.find((draft) => lineTargetKey(draft.target) === key);
+        const replaced = replacingKey
+            ? drafts.find((draft) => lineTargetKey(draft.target) === replacingKey)
+            : undefined;
+        if (existing && !replaced) {
+            focusDraft(key);
+            return;
+        }
+        onDraftsChange([
+            ...drafts.filter((draft) => {
+                const draftKey = lineTargetKey(draft.target);
+                return draftKey !== key && draftKey !== replacingKey;
+            }),
+            { target: normalized, body: replaced?.body || existing?.body || "" },
+        ]);
+        setFocusKey(key);
+    }
+
+    /** Click on a line number; Shift+click extends the last clicked line into a range, like GitHub. */
+    function selectLine(target: LineTarget, extend: boolean) {
+        const anchor = anchorRef.current;
+        if (extend && anchor && anchor.side === target.side && anchor.line !== target.line) {
+            const start = Math.min(anchor.line, target.line);
+            const end = Math.max(anchor.line, target.line);
+            openDraft({ ...target, line: end, startLine: start }, anchor.draftKey);
+            anchorRef.current = { ...anchor, draftKey: lineTargetKey({ side: target.side, line: end }) };
+            return;
+        }
+        anchorRef.current = { side: target.side, line: target.line, draftKey: lineTargetKey(target) };
+        openDraft({ path, side: target.side, line: target.line, text: target.text });
+    }
+
+    function closeDraft(key: string) {
+        const draft = drafts.find((entry) => lineTargetKey(entry.target) === key);
+        onDraftsChange(drafts.filter((entry) => lineTargetKey(entry.target) !== key));
+        if (draft) {
+            focusLineNumber(draft.target);
+        }
+    }
+
+    function saveDraft(key: string, mode: "stage" | "single") {
+        const draft = drafts.find((entry) => lineTargetKey(entry.target) === key);
+        const body = draft?.body.trim();
+        if (!draft || !body || commentBlockedReason) {
             return;
         }
 
         if (mode === "stage") {
-            onAddComment(compose, body);
+            onAddComment(draft.target, body);
         } else {
-            onAddSingleComment(compose, body);
+            onAddSingleComment(draft.target, body);
         }
-        resetComposer();
+        closeDraft(key);
     }
 
-    const canSuggest = compose?.side === "RIGHT";
-    const canSave = noteValue.trim().length > 0;
+    function changeDraft(key: string, body: string) {
+        onDraftsChange(drafts.map((draft) => (lineTargetKey(draft.target) === key ? { ...draft, body } : draft)));
+    }
+
+    // Typing in a form changes `drafts` on every key; rows only depend on where the forms are.
+    const draftTargetsKey = drafts
+        .map((draft) => `${lineTargetKey(draft.target)}~${draft.target.startLine ?? ""}`)
+        .join(",");
+    const draftTargets = useMemo(
+        () => drafts.map((draft) => draft.target),
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by position, not body
+        [draftTargetsKey],
+    );
+
+    const selectedKeys = useMemo(() => {
+        const keys = new Set<string>();
+        for (const target of draftTargets) {
+            for (let line = target.startLine ?? target.line; line <= target.line; line++) {
+                keys.add(`${target.side}:${line}`);
+            }
+        }
+        return keys;
+    }, [draftTargets]);
 
     return (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border bg-background">
+        <div ref={rootRef} className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border bg-background">
             <FileDiffHeader
                 path={path}
                 file={file}
@@ -339,6 +513,16 @@ export function FileDiffViewer({
                     matchCount={searchMatches.length}
                     activeMatchIndex={searchMatches.findIndex((match) => match.id === activeMatchId)}
                     onQueryChange={setSearchQuery}
+                    onKeyDown={(event) => {
+                        // Enter / Shift+Enter step through matches, like the browser's find bar.
+                        if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                            event.preventDefault();
+                            stepSearchMatch(event.shiftKey ? -1 : 1);
+                        } else if (event.key === "Escape") {
+                            event.preventDefault();
+                            closeSearch();
+                        }
+                    }}
                     onPrevious={() => stepSearchMatch(-1)}
                     onNext={() => stepSearchMatch(1)}
                     onClose={closeSearch}
@@ -360,7 +544,7 @@ export function FileDiffViewer({
                             Showing the first {rendered.lines.length} lines of a longer diff.
                         </p>
                     ) : null}
-                    <CanCommentOnContext.Provider value={canCommentOn}>
+                    <CommentGateContext.Provider value={commentGate}>
                         <VirtualDiffLines
                             lines={rendered.lines}
                             path={path}
@@ -380,18 +564,23 @@ export function FileDiffViewer({
                             number={number}
                             canApplySuggestions={canApplySuggestions}
                             mentionUsers={mentionUsers}
-                            disabled={disabled}
-                            selected={compose}
-                            noteValue={noteValue}
-                            canSuggest={canSuggest}
-                            canSave={canSave}
+                            drafts={drafts}
+                            draftTargets={draftTargets}
+                            focusKey={focusKey}
+                            selectedKeys={selectedKeys}
                             hasPendingReview={hasPendingReview}
-                            onNoteChange={setDraftBody}
-                            onCancelCompose={resetComposer}
-                            onSaveCompose={(mode) => void saveComment(mode)}
-                            onSelect={(target) => {
-                                setCompose({ ...target, text: target.text ?? "" });
-                                setDraftBody("");
+                            textForRange={textForRange}
+                            onDraftChange={changeDraft}
+                            onCancelDraft={closeDraft}
+                            onSaveDraft={saveDraft}
+                            onSelectLine={selectLine}
+                            onCommentSelection={(target) => {
+                                anchorRef.current = {
+                                    side: target.side,
+                                    line: target.startLine ?? target.line,
+                                    draftKey: lineTargetKey(target),
+                                };
+                                openDraft(target);
                             }}
                             onExpandGap={(gapId, direction) => {
                                 if (direction === "full") {
@@ -409,7 +598,7 @@ export function FileDiffViewer({
                             searchMatches={searchMatches}
                             activeMatchId={activeMatchId}
                         />
-                    </CanCommentOnContext.Provider>
+                    </CommentGateContext.Provider>
                 </div>
             )}
         </div>
@@ -476,7 +665,15 @@ function FileDiffHeader({
 }) {
     return (
         <header className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/30 px-2 py-1.5">
-            <code className="min-w-0 flex-1 truncate font-mono text-xs">{path}</code>
+            <code
+                className="min-w-0 flex-1 truncate font-mono text-xs"
+                title={file?.previousPath ? `Renamed from ${file.previousPath}` : path}
+            >
+                {file?.previousPath && file.previousPath !== path ? (
+                    <span className="text-muted-foreground">{file.previousPath} → </span>
+                ) : null}
+                {path}
+            </code>
             <HelpTooltip label="Find in file (⌘F)">
                 <Button type="button" variant="ghost" size="icon-sm" className="size-7" onClick={onOpenSearch}>
                     <Search className="size-3.5" aria-hidden="true" />
@@ -548,6 +745,7 @@ function FileDiffSearchBar({
     matchCount,
     activeMatchIndex,
     onQueryChange,
+    onKeyDown,
     onPrevious,
     onNext,
     onClose,
@@ -557,6 +755,7 @@ function FileDiffSearchBar({
     matchCount: number;
     activeMatchIndex: number;
     onQueryChange: (query: string) => void;
+    onKeyDown: (event: ReactKeyboardEvent<HTMLInputElement>) => void;
     onPrevious: () => void;
     onNext: () => void;
     onClose: () => void;
@@ -565,12 +764,13 @@ function FileDiffSearchBar({
         query.trim().length === 0 ? "" : matchCount === 0 ? "No matches" : `${activeMatchIndex + 1} of ${matchCount}`;
 
     return (
-        <div className="flex shrink-0 items-center gap-2 border-b bg-muted/40 px-2 py-1.5">
+        <div data-escape-guard="" className="flex shrink-0 items-center gap-2 border-b bg-muted/40 px-2 py-1.5">
             <Search className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <Input
                 ref={inputRef}
                 value={query}
                 onChange={(event) => onQueryChange(event.target.value)}
+                onKeyDown={onKeyDown}
                 placeholder="Find in file…"
                 className="h-7 min-w-0 flex-1 font-mono text-xs"
                 aria-label="Find in file"
@@ -662,10 +862,9 @@ function StubPanel({ stub, onLoadAnyway }: { stub: FileStubReason; onLoadAnyway:
 function LineCommentComposer({
     compose,
     noteValue,
-    canSuggest,
-    canSave,
     hasPendingReview,
     disabled,
+    autoFocus,
     previewBaseUrl,
     repository,
     number,
@@ -678,10 +877,10 @@ function LineCommentComposer({
 }: {
     compose: LineTarget;
     noteValue: string;
-    canSuggest: boolean;
-    canSave: boolean;
     hasPendingReview: boolean;
-    disabled?: boolean;
+    /** Reason new comments are blocked, shown instead of the submit buttons. */
+    disabled: string | null;
+    autoFocus: boolean;
     previewBaseUrl: string;
     repository: string;
     number: number;
@@ -696,9 +895,19 @@ function LineCommentComposer({
     const author = viewerLogin ?? "you";
     const hasSuggestion = hasSuggestionFence(noteValue);
     const stageLabel = hasPendingReview ? "Add review comment" : "Start a review";
+    const canSuggest = compose.side === "RIGHT";
+    const canSave = noteValue.trim().length > 0 && !disabled;
+    const lineLabel =
+        compose.startLine !== undefined
+            ? `lines ${sideLabel}${compose.startLine}–${sideLabel}${compose.line}`
+            : `line ${sideLabel}${compose.line}`;
 
     return (
-        <div className="border-y border-amber-200/90 bg-[#fff8c5] px-3 py-2.5 font-sans dark:border-amber-900/50 dark:bg-amber-950">
+        <div
+            data-escape-guard=""
+            data-composer-key={lineTargetKey(compose)}
+            className="border-y border-amber-200/90 bg-[#fff8c5] px-3 py-2.5 font-sans dark:border-amber-900/50 dark:bg-amber-950"
+        >
             <div className="overflow-hidden rounded-md border border-border/80 bg-background shadow-sm">
                 <header className="flex items-center gap-2 border-b px-3 py-2">
                     {viewerAvatarUrl ? (
@@ -711,10 +920,7 @@ function LineCommentComposer({
                             {author.slice(0, 1)}
                         </span>
                     )}
-                    <p className="min-w-0 flex-1 truncate text-sm font-medium">
-                        Add a comment on line {sideLabel}
-                        {compose.line}
-                    </p>
+                    <p className="min-w-0 flex-1 truncate text-sm font-medium">Add a comment on {lineLabel}</p>
                     <div className="flex shrink-0 items-center gap-1">
                         {canSuggest ? (
                             <HelpTooltip
@@ -728,7 +934,6 @@ function LineCommentComposer({
                                     type="button"
                                     size="sm"
                                     variant={hasSuggestion ? "secondary" : "ghost"}
-                                    disabled={disabled}
                                     className="h-7 gap-1 px-2 text-xs"
                                     onClick={() => {
                                         if (hasSuggestion) {
@@ -757,12 +962,16 @@ function LineCommentComposer({
                 </header>
 
                 <div className="p-2">
+                    {disabled ? (
+                        <p className="mb-2 rounded-md bg-amber-500/10 px-2 py-1.5 text-xs text-amber-800 dark:text-amber-200">
+                            {disabled}
+                        </p>
+                    ) : null}
                     <MarkdownComposer
                         compact
-                        autoFocus
+                        autoFocus={autoFocus}
                         value={noteValue}
                         onChange={onNoteChange}
-                        disabled={disabled}
                         rows={hasSuggestion ? 5 : 3}
                         placeholder="Add your comment here, be kind"
                         previewBaseUrl={previewBaseUrl}
@@ -772,6 +981,11 @@ function LineCommentComposer({
                         mentionUsers={mentionUsers}
                         pullRequestNumber={number}
                         onSubmitKey={() => onSave("stage")}
+                        onEscapeKey={() => {
+                            if (!noteValue.trim()) {
+                                onCancel();
+                            }
+                        }}
                         className="shadow-sm"
                         footer={
                             <>
@@ -785,7 +999,7 @@ function LineCommentComposer({
                                         size="sm"
                                         variant="outline"
                                         className="h-7"
-                                        disabled={!canSave || disabled}
+                                        disabled={!canSave}
                                         onClick={() => onSave("single")}
                                     >
                                         Add single comment
@@ -794,7 +1008,7 @@ function LineCommentComposer({
                                 <Button
                                     type="button"
                                     size="sm"
-                                    disabled={!canSave || disabled}
+                                    disabled={!canSave}
                                     className="h-7 bg-[#1f883d] text-white hover:bg-[#1a7f37] dark:bg-[#238636] dark:hover:bg-[#2ea043]"
                                     onClick={() => onSave("stage")}
                                 >
@@ -856,22 +1070,36 @@ function lineTargetFromSelection(
         return null;
     }
 
-    const anchor = selection.anchorNode instanceof Element ? selection.anchorNode : selection.anchorNode.parentElement;
-    const codeEl = anchor?.closest("[data-diff-code]");
-    if (!(codeEl instanceof HTMLElement) || !container.contains(codeEl)) {
+    const codeFor = (node: Node | null) => {
+        const element = node instanceof Element ? node : (node?.parentElement ?? null);
+        const code = element?.closest("[data-diff-code]");
+        return code instanceof HTMLElement && container.contains(code) ? code : null;
+    };
+    const anchorEl = codeFor(selection.anchorNode);
+    const focusEl = codeFor(selection.focusNode) ?? anchorEl;
+    if (!anchorEl || !focusEl) {
         return null;
     }
 
-    const line = Number(codeEl.getAttribute("data-diff-line"));
-    const side = codeEl.getAttribute("data-diff-side");
-    const codePath = codeEl.getAttribute("data-diff-path");
-    if (!codePath || codePath !== path || !Number.isFinite(line) || (side !== "LEFT" && side !== "RIGHT")) {
+    const read = (element: HTMLElement) => ({
+        line: Number(element.getAttribute("data-diff-line")),
+        side: element.getAttribute("data-diff-side"),
+        path: element.getAttribute("data-diff-path"),
+    });
+    const anchor = read(anchorEl);
+    const focus = read(focusEl);
+    const side = anchor.side;
+    if (anchor.path !== path || !Number.isFinite(anchor.line) || (side !== "LEFT" && side !== "RIGHT")) {
         return null;
     }
+    // A selection spanning several lines of one side comments on the whole range.
+    const end = focus.side === side && Number.isFinite(focus.line) ? focus.line : anchor.line;
+    const start = Math.min(anchor.line, end);
+    const last = Math.max(anchor.line, end);
 
     return {
-        target: { path, line, side, text: selectedText },
-        codeEl,
+        target: { path, line: last, side, text: "", ...(start < last ? { startLine: start } : {}) },
+        codeEl: last === anchor.line ? anchorEl : focusEl,
     };
 }
 
@@ -885,17 +1113,18 @@ function codeElementForTarget(container: HTMLElement, target: LineTarget): HTMLE
 function DiffLineNumber({
     number,
     target,
-    disabled,
+    primary = true,
     selected,
     onSelect,
 }: {
     number: number | null;
     target: LineTarget | null;
-    disabled?: boolean;
+    /** Shows the hover "+" (one per row in the unified layout). */
+    primary?: boolean;
     selected: boolean;
-    onSelect: (target: LineTarget) => void;
+    onSelect: (target: LineTarget, extend: boolean) => void;
 }) {
-    const canCommentOn = useContext(CanCommentOnContext);
+    const gate = useContext(CommentGateContext);
 
     if (number == null) {
         return (
@@ -903,24 +1132,39 @@ function DiffLineNumber({
         );
     }
 
-    const clickable = target != null && !disabled && canCommentOn(target);
+    const inDiff = target != null && gate.allows(target);
+    const clickable = inDiff && gate.blockedReason === null;
+    const title = clickable
+        ? "Add a comment on this line (Shift+click to comment on a range)"
+        : target == null
+          ? undefined
+          : inDiff
+            ? (gate.blockedReason ?? undefined)
+            : OUTSIDE_DIFF_HINT;
 
     return (
         <span
             role={clickable ? "button" : undefined}
             tabIndex={clickable ? 0 : undefined}
-            title={clickable ? "Add comment on this line" : undefined}
+            title={title}
             aria-label={clickable ? `Add comment on line ${number}` : undefined}
+            {...(target ? { "data-line-number": lineTargetKey(target) } : {})}
             className={cn(
-                "select-none px-2 text-right text-muted-foreground/70 tabular-nums",
+                "relative select-none px-2 text-right text-muted-foreground/70 tabular-nums outline-none",
                 clickable &&
-                    "cursor-pointer hover:bg-sky-500/15 hover:text-sky-800 dark:hover:bg-sky-500/20 dark:hover:text-sky-200",
-                selected && "font-medium text-sky-700 dark:text-sky-300",
+                    "cursor-pointer hover:bg-sky-500/15 hover:text-sky-800 focus-visible:bg-sky-500/20 focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-sky-500 dark:hover:bg-sky-500/20 dark:hover:text-sky-200",
+                selected && "bg-sky-500/15 font-medium text-sky-700 dark:text-sky-300",
             )}
+            onMouseDown={(event) => {
+                // Shift+click must not extend a text selection across the code.
+                if (clickable && event.shiftKey) {
+                    event.preventDefault();
+                }
+            }}
             onClick={(event) => {
                 event.stopPropagation();
                 if (clickable) {
-                    onSelect(target);
+                    onSelect(target, event.shiftKey);
                 }
             }}
             onKeyDown={(event) => {
@@ -929,10 +1173,16 @@ function DiffLineNumber({
                 }
                 if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    onSelect(target);
+                    onSelect(target, event.shiftKey);
                 }
             }}
         >
+            {clickable && primary ? (
+                <Plus
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 left-0.5 size-3.5 -translate-y-1/2 rounded-sm bg-sky-600 p-px text-white opacity-0 transition-opacity group-hover/line:opacity-100"
+                />
+            ) : null}
             {number}
         </span>
     );
@@ -963,13 +1213,23 @@ function DiffCodeCell({
                   }
                 : {})}
             className={cn(
-                "block select-text px-2 text-foreground",
-                wrapLines ? "whitespace-pre-wrap wrap-anywhere" : "whitespace-pre",
+                "block min-w-0 select-text text-foreground",
+                wrapLines ? "px-2 whitespace-pre-wrap wrap-anywhere" : "overflow-hidden whitespace-pre",
                 splitSide === "LEFT" && "group-data-[select-side=RIGHT]/diff:select-none",
                 splitSide === "RIGHT" && "group-data-[select-side=LEFT]/diff:select-none",
             )}
         >
-            {children}
+            {wrapLines ? (
+                children
+            ) : (
+                // Only the code scrolls sideways; line numbers stay put, like GitHub.
+                <span
+                    className="block w-max min-w-full px-2"
+                    style={{ transform: "translateX(calc(-1 * var(--diff-scroll-x, 0px)))" }}
+                >
+                    {children}
+                </span>
+            )}
         </span>
     );
 }
@@ -990,6 +1250,7 @@ function DiffSelectionCommentPopup({
     return createPortal(
         <div
             data-diff-selection-comment=""
+            data-escape-guard=""
             className="pointer-events-none fixed z-50 -translate-x-1/2 -translate-y-full pb-1.5"
             style={{ left: popup.x, top: popup.y }}
         >
@@ -1144,16 +1405,17 @@ function VirtualDiffLines({
     number,
     canApplySuggestions,
     mentionUsers,
-    disabled,
-    selected,
-    noteValue,
-    canSuggest,
-    canSave,
+    drafts,
+    draftTargets,
+    focusKey,
+    selectedKeys,
     hasPendingReview,
-    onNoteChange,
-    onCancelCompose,
-    onSaveCompose,
-    onSelect,
+    textForRange,
+    onDraftChange,
+    onCancelDraft,
+    onSaveDraft,
+    onSelectLine,
+    onCommentSelection,
     onExpandGap,
     onRemovePending,
     onUpdatePending,
@@ -1180,16 +1442,17 @@ function VirtualDiffLines({
     number: number;
     canApplySuggestions?: boolean;
     mentionUsers?: Array<{ login: string; name?: string | null; avatarUrl?: string | null }>;
-    disabled?: boolean;
-    selected: LineTarget | null;
-    noteValue: string;
-    canSuggest: boolean;
-    canSave: boolean;
+    drafts: ReadonlyArray<LineDraft>;
+    draftTargets: ReadonlyArray<LineTarget>;
+    focusKey: string | null;
+    selectedKeys: ReadonlySet<string>;
     hasPendingReview: boolean;
-    onNoteChange: (value: string) => void;
-    onCancelCompose: () => void;
-    onSaveCompose: (mode: "stage" | "single") => void;
-    onSelect: (target: LineTarget) => void;
+    textForRange: (side: DiffSide, start: number, end: number) => string;
+    onDraftChange: (key: string, body: string) => void;
+    onCancelDraft: (key: string) => void;
+    onSaveDraft: (key: string, mode: "stage" | "single") => void;
+    onSelectLine: (target: LineTarget, extend: boolean) => void;
+    onCommentSelection: (target: LineTarget) => void;
     onExpandGap: (gapId: string, direction: "up" | "down" | "all" | "full") => void;
     onRemovePending: (commentId: string) => Promise<void>;
     onUpdatePending: (commentId: string, body: string) => Promise<void>;
@@ -1200,7 +1463,7 @@ function VirtualDiffLines({
 }) {
     const rootRef = useRef<HTMLDivElement>(null);
     const parentRef = useRef<HTMLDivElement>(null);
-    const canCommentOn = useContext(CanCommentOnContext);
+    const gate = useContext(CommentGateContext);
     const leftScrollRef = useRef<HTMLDivElement>(null);
     const rightScrollRef = useRef<HTMLDivElement>(null);
     const unifiedScrollRef = useRef<HTMLDivElement>(null);
@@ -1230,9 +1493,9 @@ function VirtualDiffLines({
                 splitView,
                 pendingComments,
                 threads,
-                compose: selected,
+                composers: draftTargets,
             }),
-        [lines, path, layout, splitView, pendingComments, threads, selected],
+        [lines, path, layout, splitView, pendingComments, threads, draftTargets],
     );
     const virtualRowsRef = useRef(virtualRows);
     virtualRowsRef.current = virtualRows;
@@ -1309,6 +1572,18 @@ function VirtualDiffLines({
         },
         measureElement: (element) => element.getBoundingClientRect().height,
         overscan: 24,
+        // Open comment forms stay mounted off-screen: remounting would lose focus, caret and
+        // uploads, and autofocus would yank the scroll back to them.
+        rangeExtractor: useCallback(
+            (range: Range) => {
+                const indexes = defaultRangeExtractor(range);
+                const extra = virtualRows.flatMap((row, index) =>
+                    row.kind === "compose" && !indexes.includes(index) ? [index] : [],
+                );
+                return extra.length === 0 ? indexes : [...indexes, ...extra].sort((a, b) => a - b);
+            },
+            [virtualRows],
+        ),
     });
 
     // Keep the reader on the same line when the presentation changes (layout, visible versions,
@@ -1352,7 +1627,9 @@ function VirtualDiffLines({
     });
 
     const pendingByLine = new Set(
-        pendingComments.filter((comment) => comment.path === path).map((comment) => `${comment.side}:${comment.line}`),
+        pendingComments
+            .filter((comment) => comment.path === path && !comment.outdated)
+            .map((comment) => `${comment.side}:${comment.line}`),
     );
 
     const horizontalScroller = useCallback(
@@ -1384,7 +1661,8 @@ function VirtualDiffLines({
         if (!scroller) {
             return true;
         }
-        const paneRect = pane.getBoundingClientRect();
+        // The visible part of the code, right of the line numbers.
+        const paneRect = (hit.closest<HTMLElement>("[data-diff-code]") ?? pane).getBoundingClientRect();
         const hitRect = hit.getBoundingClientRect();
         if (hitRect.left >= paneRect.left && hitRect.right <= paneRect.right) {
             return true;
@@ -1426,10 +1704,10 @@ function VirtualDiffLines({
     }, [activeMatchId, searchMatches, virtualizer, revealActiveSearchHit]);
 
     useEffect(() => {
-        if (selected) {
+        if (draftTargets.length > 0) {
             setSelectionPopup(null);
         }
-    }, [selected]);
+    }, [draftTargets]);
 
     const repositionSelectionPopup = useCallback(() => {
         const scroller = parentRef.current;
@@ -1460,7 +1738,7 @@ function VirtualDiffLines({
 
     useEffect(() => {
         const scroller = parentRef.current;
-        if (!scroller || disabled) {
+        if (!scroller || gate.blockedReason) {
             return;
         }
 
@@ -1468,7 +1746,7 @@ function VirtualDiffLines({
             const mouseX = event.clientX;
             requestAnimationFrame(() => {
                 const match = lineTargetFromSelection(scroller, path);
-                if (!match || !canCommentOn(match.target)) {
+                if (!match || !gate.allows(match.target)) {
                     setSelectionPopup(null);
                     return;
                 }
@@ -1499,7 +1777,7 @@ function VirtualDiffLines({
             window.removeEventListener("scroll", repositionSelectionPopup, { capture: true });
             window.removeEventListener("keydown", onKeyDown);
         };
-    }, [path, disabled, canCommentOn, repositionSelectionPopup]);
+    }, [path, gate, repositionSelectionPopup]);
 
     // Lock a drag selection to the column it starts in, so selecting old code in split view does
     // not sweep the new column (and its text) into the selection.
@@ -1654,17 +1932,17 @@ function VirtualDiffLines({
     }, [layout, splitView, wrapLines, lineHeight, horizontalScroller]);
 
     useEffect(() => {
-        if (!selected) {
+        if (!focusKey) {
             return;
         }
-        const index = virtualRows.findIndex((row) => row.kind === "compose");
+        const index = virtualRows.findIndex((row) => row.kind === "compose" && lineTargetKey(row.target) === focusKey);
         if (index >= 0) {
             // Only scroll when the composer would open off-screen.
             virtualizer.scrollToIndex(index, { align: "auto" });
         }
-        // Scroll once when the compose target changes; ignore virtualizer identity churn.
+        // Scroll once when the focused form changes; ignore virtualizer identity churn.
         // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional
-    }, [selected?.side, selected?.line]);
+    }, [focusKey]);
 
     return (
         <div
@@ -1711,29 +1989,33 @@ function VirtualDiffLines({
                                             number={number}
                                             canApplySuggestions={canApplySuggestions}
                                             mentionUsers={mentionUsers}
-                                            disabled={disabled}
                                             minimized={minimizeComments}
                                             onRemovePending={onRemovePending}
                                             onUpdatePending={onUpdatePending}
                                             onReply={onReplyToThread}
+                                            textForRange={textForRange}
                                         />
                                     ) : row.kind === "compose" ? (
                                         <LineCommentComposer
                                             compose={row.target}
-                                            noteValue={noteValue}
-                                            canSuggest={canSuggest}
-                                            canSave={canSave}
+                                            noteValue={
+                                                drafts.find(
+                                                    (draft) =>
+                                                        lineTargetKey(draft.target) === lineTargetKey(row.target),
+                                                )?.body ?? ""
+                                            }
                                             hasPendingReview={hasPendingReview}
-                                            disabled={disabled}
+                                            disabled={gate.blockedReason}
+                                            autoFocus={focusKey === lineTargetKey(row.target)}
                                             previewBaseUrl={previewBaseUrl}
                                             repository={repository}
                                             number={number}
                                             mentionUsers={mentionUsers}
                                             viewerLogin={viewerLogin}
                                             viewerAvatarUrl={viewerAvatarUrl}
-                                            onNoteChange={onNoteChange}
-                                            onCancel={onCancelCompose}
-                                            onSave={onSaveCompose}
+                                            onNoteChange={(body) => onDraftChange(lineTargetKey(row.target), body)}
+                                            onCancel={() => onCancelDraft(lineTargetKey(row.target))}
+                                            onSave={(mode) => onSaveDraft(lineTargetKey(row.target), mode)}
                                         />
                                     ) : row.kind === "split" ? (
                                         <SplitRowView
@@ -1744,13 +2026,12 @@ function VirtualDiffLines({
                                             wrapLines={wrapLines}
                                             syntax={syntax}
                                             pendingByLine={pendingByLine}
-                                            disabled={disabled}
-                                            selected={selected}
+                                            selectedKeys={selectedKeys}
                                             leftScroll={leftScroll}
                                             rightScroll={rightScroll}
                                             searchMatches={searchMatches}
                                             activeMatchId={activeMatchId}
-                                            onSelect={onSelect}
+                                            onSelect={onSelectLine}
                                             onExpandGap={onExpandGap}
                                         />
                                     ) : (
@@ -1762,12 +2043,11 @@ function VirtualDiffLines({
                                             wrapLines={wrapLines}
                                             syntax={syntax}
                                             pendingByLine={pendingByLine}
-                                            disabled={disabled}
-                                            selected={selected}
+                                            selectedKeys={selectedKeys}
                                             scroll={unifiedScroll}
                                             searchMatches={searchMatches}
                                             activeMatchId={activeMatchId}
-                                            onSelect={onSelect}
+                                            onSelect={onSelectLine}
                                             onExpandGap={onExpandGap}
                                         />
                                     )}
@@ -1827,7 +2107,7 @@ function VirtualDiffLines({
                 <DiffSelectionCommentPopup
                     popup={selectionPopup}
                     onComment={(target) => {
-                        onSelect(target);
+                        onCommentSelection(target);
                         setSelectionPopup(null);
                         window.getSelection()?.removeAllRanges();
                     }}
@@ -2013,8 +2293,7 @@ function UnifiedRow({
     wrapLines,
     syntax,
     pendingByLine,
-    disabled,
-    selected,
+    selectedKeys,
     scroll,
     searchMatches,
     activeMatchId,
@@ -2028,12 +2307,11 @@ function UnifiedRow({
     wrapLines: boolean;
     syntax: FileSyntaxMaps;
     pendingByLine: Set<string>;
-    disabled?: boolean;
-    selected: LineTarget | null;
+    selectedKeys: ReadonlySet<string>;
     scroll: number;
     searchMatches: ReadonlyArray<DiffSearchMatch>;
     activeMatchId: number;
-    onSelect: (target: LineTarget) => void;
+    onSelect: (target: LineTarget, extend: boolean) => void;
     onExpandGap: (gapId: string, direction: "up" | "down" | "all" | "full") => void;
 }) {
     if (line.kind === "gap") {
@@ -2050,18 +2328,8 @@ function UnifiedRow({
 
     const target = targetForLine(path, line);
     const { left: leftTarget, right: rightTarget } = unifiedLineTargets(path, line);
-    const isLeftSelected =
-        selected != null &&
-        leftTarget != null &&
-        selected.path === leftTarget.path &&
-        selected.line === leftTarget.line &&
-        selected.side === leftTarget.side;
-    const isRightSelected =
-        selected != null &&
-        rightTarget != null &&
-        selected.path === rightTarget.path &&
-        selected.line === rightTarget.line &&
-        selected.side === rightTarget.side;
+    const isLeftSelected = leftTarget != null && selectedKeys.has(lineTargetKey(leftTarget));
+    const isRightSelected = rightTarget != null && selectedKeys.has(lineTargetKey(rightTarget));
     const isRowSelected = isLeftSelected || isRightSelected;
     const hasPending =
         (leftTarget && pendingByLine.has(`${leftTarget.side}:${leftTarget.line}`)) ||
@@ -2085,21 +2353,21 @@ function UnifiedRow({
                     "grid h-full w-full",
                     wrapLines
                         ? "grid-cols-[3.5rem_3.5rem_minmax(0,1fr)] items-start"
-                        : "grid-cols-[3.5rem_3.5rem_minmax(0,max-content)]",
+                        : "grid-cols-[3.5rem_3.5rem_minmax(0,1fr)]",
                 )}
                 style={{ minHeight: lineHeight }}
             >
                 <DiffLineNumber
                     number={line.oldNumber}
                     target={leftTarget}
-                    disabled={disabled}
+                    primary={target?.side === "LEFT"}
                     selected={isLeftSelected}
                     onSelect={onSelect}
                 />
                 <DiffLineNumber
                     number={line.newNumber}
                     target={rightTarget}
-                    disabled={disabled}
+                    primary={target?.side === "RIGHT"}
                     selected={isRightSelected}
                     onSelect={onSelect}
                 />
@@ -2125,8 +2393,7 @@ function SplitRowView({
     wrapLines,
     syntax,
     pendingByLine,
-    disabled,
-    selected,
+    selectedKeys,
     leftScroll,
     rightScroll,
     searchMatches,
@@ -2141,13 +2408,12 @@ function SplitRowView({
     wrapLines: boolean;
     syntax: FileSyntaxMaps;
     pendingByLine: Set<string>;
-    disabled?: boolean;
-    selected: LineTarget | null;
+    selectedKeys: ReadonlySet<string>;
     leftScroll: number;
     rightScroll: number;
     searchMatches: ReadonlyArray<DiffSearchMatch>;
     activeMatchId: number;
-    onSelect: (target: LineTarget) => void;
+    onSelect: (target: LineTarget, extend: boolean) => void;
     onExpandGap: (gapId: string, direction: "up" | "down" | "all" | "full") => void;
 }) {
     if (row.kind === "gap") {
@@ -2187,8 +2453,8 @@ function SplitRowView({
     const right = row.right;
     const leftText = left?.text ?? "";
     const rightText = right?.text ?? "";
-    const leftChrome = splitPaneChrome(path, left, "LEFT", pendingByLine, selected);
-    const rightChrome = splitPaneChrome(path, right, "RIGHT", pendingByLine, selected);
+    const leftChrome = splitPaneChrome(path, left, "LEFT", pendingByLine, selectedKeys);
+    const rightChrome = splitPaneChrome(path, right, "RIGHT", pendingByLine, selectedKeys);
     const wordDiff = left?.kind === "del" && right?.kind === "add" ? diffWords(leftText, rightText) : null;
 
     return (
@@ -2212,8 +2478,7 @@ function SplitRowView({
                         wrapLines={wrapLines}
                         syntax={syntax}
                         wordDiff={wordDiff}
-                        disabled={disabled}
-                        selected={selected}
+                        selectedKeys={selectedKeys}
                         searchMatches={searchMatches}
                         activeMatchId={activeMatchId}
                         onSelect={onSelect}
@@ -2238,8 +2503,7 @@ function SplitRowView({
                         wrapLines={wrapLines}
                         syntax={syntax}
                         wordDiff={wordDiff}
-                        disabled={disabled}
-                        selected={selected}
+                        selectedKeys={selectedKeys}
                         searchMatches={searchMatches}
                         activeMatchId={activeMatchId}
                         onSelect={onSelect}
@@ -2258,8 +2522,7 @@ function SplitCell({
     wrapLines,
     syntax,
     wordDiff,
-    disabled,
-    selected,
+    selectedKeys,
     searchMatches,
     activeMatchId,
     onSelect,
@@ -2271,43 +2534,17 @@ function SplitCell({
     wrapLines: boolean;
     syntax: FileSyntaxMaps;
     wordDiff: ReturnType<typeof diffWords> | null;
-    disabled?: boolean;
-    selected: LineTarget | null;
+    selectedKeys: ReadonlySet<string>;
     searchMatches: ReadonlyArray<DiffSearchMatch>;
     activeMatchId: number;
-    onSelect: (target: LineTarget) => void;
+    onSelect: (target: LineTarget, extend: boolean) => void;
 }) {
     if (!line) {
         return <div className="h-full min-h-[inherit]" />;
     }
 
-    const target =
-        line.kind === "context"
-            ? {
-                  path,
-                  line: side === "LEFT" ? (line.oldNumber as number) : (line.newNumber as number),
-                  side,
-                  text: line.text,
-              }
-            : targetForLine(path, line);
-    const usableTarget =
-        target &&
-        (side === "LEFT"
-            ? target.side === "LEFT" || line.kind === "context"
-            : target.side === "RIGHT" || line.kind === "context")
-            ? {
-                  ...target,
-                  side,
-                  line: side === "LEFT" ? (line.oldNumber ?? target.line) : (line.newNumber ?? target.line),
-              }
-            : null;
-
-    const isSelected =
-        selected &&
-        usableTarget &&
-        selected.line === usableTarget.line &&
-        selected.side === usableTarget.side &&
-        selected.path === usableTarget.path;
+    const usableTarget = splitCellTarget(path, line, side);
+    const isSelected = usableTarget !== null && selectedKeys.has(lineTargetKey(usableTarget));
     const number = side === "LEFT" ? line.oldNumber : line.newNumber;
     const tokens = tokensForDiffLine(syntax, line.kind, line.oldNumber, line.newNumber);
     const wordSide = side === "LEFT" ? "del" : "add";
@@ -2318,16 +2555,10 @@ function SplitCell({
         <div
             className={cn(
                 "grid h-full w-full",
-                wrapLines ? "grid-cols-[3rem_minmax(0,1fr)] items-start" : "grid-cols-[3rem_minmax(0,max-content)]",
+                wrapLines ? "grid-cols-[3rem_minmax(0,1fr)] items-start" : "grid-cols-[3rem_minmax(0,1fr)]",
             )}
         >
-            <DiffLineNumber
-                number={number}
-                target={usableTarget}
-                disabled={disabled}
-                selected={Boolean(isSelected)}
-                onSelect={onSelect}
-            />
+            <DiffLineNumber number={number} target={usableTarget} selected={isSelected} onSelect={onSelect} />
             <DiffCodeCell path={path} target={usableTarget} splitSide={side} wrapLines={wrapLines}>
                 <DiffCodeText
                     text={line.text}
@@ -2376,48 +2607,29 @@ function diffLineSelectionClass(isSelected: boolean, hasPending: boolean): strin
     );
 }
 
+/** The line a split column cell comments on: its own side's number, never the other side's. */
+function splitCellTarget(path: string, line: DiffLine, side: DiffSide): LineTarget | null {
+    if (line.kind === "hunk" || line.kind === "gap") {
+        return null;
+    }
+    const number = side === "LEFT" ? line.oldNumber : line.newNumber;
+    const ownsSide = line.kind === "context" || (side === "LEFT" ? line.kind === "del" : line.kind === "add");
+    return number !== null && ownsSide ? { path, line: number, side, text: line.text } : null;
+}
+
 function splitPaneChrome(
     path: string,
     line: DiffLine | null,
     side: DiffSide,
     pendingByLine: Set<string>,
-    selected: LineTarget | null,
+    selectedKeys: ReadonlySet<string>,
 ): { isSelected: boolean; hasPending: boolean } {
-    if (!line) {
+    const target = line ? splitCellTarget(path, line, side) : null;
+    if (!target) {
         return { isSelected: false, hasPending: false };
     }
-
-    const target =
-        line.kind === "context"
-            ? {
-                  path,
-                  line: side === "LEFT" ? (line.oldNumber as number) : (line.newNumber as number),
-                  side,
-                  text: line.text,
-              }
-            : targetForLine(path, line);
-    const usableTarget =
-        target &&
-        (side === "LEFT"
-            ? target.side === "LEFT" || line.kind === "context"
-            : target.side === "RIGHT" || line.kind === "context")
-            ? {
-                  ...target,
-                  side,
-                  line: side === "LEFT" ? (line.oldNumber ?? target.line) : (line.newNumber ?? target.line),
-              }
-            : null;
-
-    return {
-        isSelected: Boolean(
-            selected &&
-            usableTarget &&
-            selected.line === usableTarget.line &&
-            selected.side === usableTarget.side &&
-            selected.path === usableTarget.path,
-        ),
-        hasPending: usableTarget ? pendingByLine.has(`${usableTarget.side}:${usableTarget.line}`) : false,
-    };
+    const key = lineTargetKey(target);
+    return { isSelected: selectedKeys.has(key), hasPending: pendingByLine.has(key) };
 }
 
 function DiffLineViewport({
@@ -2446,21 +2658,18 @@ function DiffLineViewport({
         <div
             data-diff-pane={pane}
             className={cn(
-                "relative min-w-0",
+                "group/line relative min-w-0",
                 wrapLines ? "overflow-visible" : "overflow-hidden",
                 borderRight && "border-r border-border",
                 !line && "bg-muted/20",
                 line && diffLineSelectionClass(isSelected, hasPending),
             )}
-            style={{ minHeight: lineHeight }}
+            style={
+                { minHeight: lineHeight, ...(wrapLines ? null : { "--diff-scroll-x": `${scroll}px` }) } as CSSProperties
+            }
         >
             {line ? <div className={cn("pointer-events-none absolute inset-0", lineClass(line))} aria-hidden /> : null}
-            <div
-                className={cn("relative", wrapLines ? "w-full" : "min-w-full w-max")}
-                style={wrapLines ? undefined : { transform: scroll > 0 ? `translateX(-${scroll}px)` : undefined }}
-            >
-                {children}
-            </div>
+            <div className="relative w-full">{children}</div>
         </div>
     );
 }

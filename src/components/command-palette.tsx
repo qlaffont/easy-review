@@ -118,6 +118,10 @@ export function CommandPalette() {
 
     useEffect(() => {
         function onKeyDown(event: KeyboardEvent) {
+            // A composer uses ⌘K to insert a link.
+            if (event.defaultPrevented) {
+                return;
+            }
             if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
                 event.preventDefault();
                 setOpen((value) => !value);

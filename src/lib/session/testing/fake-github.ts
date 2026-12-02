@@ -24,6 +24,7 @@ import type {
     RepositoryLabel,
     RepositoryTeam,
     RepositoryUser,
+    DiffSide,
     ReviewEvent,
     ReviewThread,
     ReviewThreadComment,
@@ -81,10 +82,23 @@ export type FakeGithub = GithubClient & {
         headSha: string;
         event: ReviewEvent;
         body: string;
-        comments: Array<{ path: string; line: number; side: string; body: string }>;
+        comments: Array<{
+            path: string;
+            line: number;
+            side: string;
+            body: string;
+            startLine?: number | null;
+            startSide?: string | null;
+        }>;
     }>;
-    /** Seed an existing review thread on a pull request. */
-    addReviewThread(token: string, repository: string, number: number, thread: ReviewThread): void;
+    /** Seed an existing review thread on a pull request. Newer fields default to a single-line thread. */
+    addReviewThread(
+        token: string,
+        repository: string,
+        number: number,
+        thread: Omit<ReviewThread, "startSide" | "originalLine" | "subjectType"> &
+            Partial<Pick<ReviewThread, "startSide" | "originalLine" | "subjectType">>,
+    ): void;
     /** Seed a conversation comment on a pull request. */
     addConversationComment(token: string, repository: string, number: number, comment: PullRequestComment): void;
     /** Seed a timeline event (commit, assignment, rename, …). */
@@ -258,6 +272,26 @@ function encode(text: string | null | undefined): Uint8Array | null {
     return new TextEncoder().encode(text);
 }
 
+type FakePendingReview = {
+    reviewId: number;
+    reviewNodeId: string;
+    body: string;
+    commitId: string;
+    comments: Array<{
+        id: number;
+        nodeId: string;
+        path: string;
+        line: number;
+        side: DiffSide;
+        startLine: number | null;
+        startSide: DiffSide | null;
+        body: string;
+        outdated: boolean;
+        /** The review thread GitHub shows the viewer for this pending comment. */
+        threadId: string | null;
+    }>;
+};
+
 function filesKey(token: string, repository: string, number: number): string {
     return `${token}:${repository}#${number}`;
 }
@@ -269,6 +303,8 @@ export function createFakeGithub(): FakeGithub {
     const filesByPullRequest = new Map<string, Array<StoredFile>>();
     const viewedFilesByPullRequest = new Map<string, Set<string>>();
     const threadsByPullRequest = new Map<string, Array<ReviewThread>>();
+    /** The viewer's GitHub pending review per pull request (one at most, as on GitHub). */
+    const pendingReviews = new Map<string, FakePendingReview>();
     const timelineByPullRequest = new Map<string, Array<PullRequestTimelineItem>>();
     const assigneesByRepository = new Map<string, Array<RepositoryUser>>();
     const teamsByRepository = new Map<string, Array<RepositoryTeam>>();
@@ -385,6 +421,24 @@ export function createFakeGithub(): FakeGithub {
         }
 
         return produce();
+    }
+
+    /** Lenient: a test may hand the session a pending review id the fake never created. */
+    function pendingFor(token: string, repository: string, number: number): FakePendingReview {
+        const key = filesKey(token, repository, number);
+        const existing = pendingReviews.get(key);
+        if (existing) {
+            return existing;
+        }
+        const created: FakePendingReview = {
+            reviewId: 1,
+            reviewNodeId: "PRR_test",
+            body: "",
+            commitId: requirePullRequest(token, repository, number).headSha,
+            comments: [],
+        };
+        pendingReviews.set(key, created);
+        return created;
     }
 
     function requirePullRequest(token: string, repository: string, number: number): PullRequestDetail {
@@ -585,7 +639,13 @@ export function createFakeGithub(): FakeGithub {
         },
         addReviewThread(token, repository, number, thread) {
             const key = filesKey(token, repository, number);
-            threadsByPullRequest.set(key, [...(threadsByPullRequest.get(key) ?? []), thread]);
+            const seeded: ReviewThread = {
+                startSide: null,
+                originalLine: thread.line,
+                subjectType: "line",
+                ...thread,
+            };
+            threadsByPullRequest.set(key, [...(threadsByPullRequest.get(key) ?? []), seeded]);
         },
         addConversationComment(token, repository, number, comment) {
             const key = filesKey(token, repository, number);
@@ -1054,15 +1114,21 @@ export function createFakeGithub(): FakeGithub {
                 });
 
                 const key = filesKey(token, input.repository, input.number);
+                if (input.githubReviewId) {
+                    pendingReviews.delete(key);
+                }
                 const created = input.comments.map((comment, index) => {
                     const id = `thread-${++replyCounter}-${index}`;
                     const databaseId = replyCounter;
                     return {
                         id,
                         path: comment.path,
-                        startLine: null,
+                        startLine: comment.startLine ?? null,
+                        startSide: comment.startLine == null ? null : (comment.startSide ?? comment.side),
                         line: comment.line,
+                        originalLine: comment.line,
                         side: comment.side,
+                        subjectType: "line",
                         isResolved: false,
                         isOutdated: false,
                         diffHunk: `@@ -${comment.line},1 +${comment.line},1 @@\n ${comment.body.slice(0, 40)}`,
@@ -1135,12 +1201,17 @@ export function createFakeGithub(): FakeGithub {
                 const key = filesKey(token, repository, number);
                 const databaseId = ++replyCounter;
                 const threadId = `thread-${databaseId}`;
+                const startLine = input.startLine ?? null;
+                const startSide = startLine == null ? null : (input.startSide ?? input.side);
                 const thread: ReviewThread = {
                     id: threadId,
                     path: input.path,
-                    startLine: null,
+                    startLine,
+                    startSide,
                     line: input.line,
+                    originalLine: input.line,
                     side: input.side,
+                    subjectType: "line",
                     isResolved: false,
                     isOutdated: false,
                     diffHunk: `@@ -${input.line},1 +${input.line},1 @@\n ${input.body.slice(0, 40)}`,
@@ -1158,6 +1229,20 @@ export function createFakeGithub(): FakeGithub {
                     ],
                 };
                 threadsByPullRequest.set(key, [...(threadsByPullRequest.get(key) ?? []), thread]);
+                if (input.pullRequestReviewNodeId) {
+                    pendingFor(token, repository, number).comments.push({
+                        id: databaseId,
+                        nodeId: `${threadId}-c0`,
+                        path: input.path,
+                        line: input.line,
+                        side: input.side,
+                        startLine,
+                        startSide,
+                        body: input.body,
+                        outdated: false,
+                        threadId,
+                    });
+                }
                 return { commentId: databaseId, commentNodeId: `${threadId}-c0` };
             });
         },
@@ -1506,26 +1591,101 @@ export function createFakeGithub(): FakeGithub {
                 };
             });
         },
-        getViewerPendingReview(_token, _repository, _number, _viewerLogin) {
-            return respond("getViewerPendingReview", () => null);
+        getViewerPendingReview(token, repository, number, _viewerLogin) {
+            return respond("getViewerPendingReview", () => {
+                const pending = pendingReviews.get(filesKey(token, repository, number));
+                return pending
+                    ? {
+                          reviewId: pending.reviewId,
+                          reviewNodeId: pending.reviewNodeId,
+                          body: pending.body,
+                          commitId: pending.commitId,
+                      }
+                    : null;
+            });
         },
-        createPendingReview(_token, _repository, _number, _headSha, _body) {
-            return respond("createPendingReview", () => ({ reviewId: 1, reviewNodeId: "PRR_test" }));
+        createPendingReview(token, repository, number, headSha, body = "") {
+            return respond("createPendingReview", () => {
+                const key = filesKey(token, repository, number);
+                if (pendingReviews.has(key)) {
+                    throw new EasyReviewError("unknown", "User can only have one pending review per pull request");
+                }
+                pendingReviews.set(key, {
+                    reviewId: 1,
+                    reviewNodeId: "PRR_test",
+                    body,
+                    commitId: headSha,
+                    comments: [],
+                });
+                return { reviewId: 1, reviewNodeId: "PRR_test" };
+            });
         },
-        submitPendingReview(_token, _repository, _number, _reviewId, _event, _body) {
-            return respond("submitPendingReview", () => {});
+        submitPendingReview(token, repository, number, _reviewId, _event, _body) {
+            return respond("submitPendingReview", () => {
+                pendingReviews.delete(filesKey(token, repository, number));
+            });
         },
-        addPendingReviewComment(_token, _repository, _number, input) {
-            return respond("addPendingReviewComment", () => ({ commentId: input.reviewId * 1000 + 1 }));
+        addPendingReviewComment(token, repository, number, input) {
+            return respond("addPendingReviewComment", () => {
+                const commentId = ++replyCounter;
+                pendingFor(token, repository, number).comments.push({
+                    id: commentId,
+                    nodeId: `PRRC_${commentId}`,
+                    path: input.path,
+                    line: input.line,
+                    side: input.side,
+                    startLine: input.startLine ?? null,
+                    startSide: input.startLine == null ? null : (input.startSide ?? input.side),
+                    body: input.body,
+                    outdated: false,
+                    threadId: null,
+                });
+                return { commentId };
+            });
         },
-        listPendingReviewComments(_token, _repository, _number, _reviewId) {
-            return respond("listPendingReviewComments", () => []);
+        deletePendingReview(token, repository, number, _reviewId) {
+            return respond("deletePendingReview", () => {
+                const key = filesKey(token, repository, number);
+                const threadIds = new Set(pendingReviews.get(key)?.comments.map((comment) => comment.threadId));
+                pendingReviews.delete(key);
+                threadsByPullRequest.set(
+                    key,
+                    (threadsByPullRequest.get(key) ?? []).filter((thread) => !threadIds.has(thread.id)),
+                );
+            });
         },
-        updatePendingReviewComment(_token, _commentNodeId, _body) {
-            return respond("updatePendingReviewComment", () => {});
+        listPendingReviewComments(token, repository, number, _reviewId) {
+            return respond("listPendingReviewComments", () =>
+                (pendingReviews.get(filesKey(token, repository, number))?.comments ?? []).map(
+                    ({ threadId: _threadId, ...comment }) => ({ ...comment }),
+                ),
+            );
         },
-        deletePendingReviewComment(_token, _commentNodeId) {
-            return respond("deletePendingReviewComment", () => {});
+        updatePendingReviewComment(_token, commentNodeId, body) {
+            return respond("updatePendingReviewComment", () => {
+                for (const pending of pendingReviews.values()) {
+                    for (const comment of pending.comments) {
+                        if (comment.nodeId === commentNodeId) {
+                            comment.body = body;
+                        }
+                    }
+                }
+            });
+        },
+        deletePendingReviewComment(_token, commentNodeId) {
+            return respond("deletePendingReviewComment", () => {
+                for (const [key, pending] of pendingReviews) {
+                    const removed = pending.comments.find((comment) => comment.nodeId === commentNodeId);
+                    if (!removed) {
+                        continue;
+                    }
+                    pending.comments = pending.comments.filter((comment) => comment !== removed);
+                    threadsByPullRequest.set(
+                        key,
+                        (threadsByPullRequest.get(key) ?? []).filter((thread) => thread.id !== removed.threadId),
+                    );
+                }
+            });
         },
         uploadPullRequestMedia(token, input) {
             return respond("uploadPullRequestMedia", () => {

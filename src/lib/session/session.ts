@@ -148,6 +148,27 @@ const INBOX_BACKGROUND_REVALIDATE_MIN_MS = CACHE_POLICY.inbox.backgroundRevalida
 /** Index of every persisted draft key so disconnect can wipe them without a store scan. */
 const DRAFT_INDEX_KEY = "review-drafts:index";
 
+/** A new line comment; `startLine`/`startSide` set the first line of a multi-line range. */
+export type LineCommentInput = {
+    path: string;
+    line: number;
+    side: DiffSide;
+    body: string;
+    startLine?: number;
+    startSide?: DiffSide;
+};
+
+/** The range start a comment stores: null for one line, including a range that starts where it ends. */
+function commentRange(input: Pick<LineCommentInput, "line" | "side" | "startLine" | "startSide">): {
+    startLine: number | null;
+    startSide: DiffSide | null;
+} {
+    const startSide = input.startSide ?? input.side;
+    return input.startLine == null || (input.startLine === input.line && startSide === input.side)
+        ? { startLine: null, startSide: null }
+        : { startLine: input.startLine, startSide };
+}
+
 function draftStorageKey(login: string, repository: string, number: number): string {
     return `review-draft:${login}:${repository}#${number}`;
 }
@@ -459,6 +480,8 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
     const reviewSubmissions = new Map<string, ReviewDraft>();
     /** Node ids of staged comments, for a removal clicked while the comment was still uploading. */
     const stagedCommentNodeIds = new Map<string, string>();
+    /** Head each draft was last synced against, so overview reads (check poll) sync only when it moves. */
+    const draftSyncedHeads = new Map<string, string>();
     /** In-app auto-merge queue — not GitHub’s repository auto-merge setting. */
     let queuedAutoMerges = new Map<string, QueuedAutoMerge>();
     const autoMergingKeys = new Set<string>();
@@ -632,6 +655,7 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
         setRepos({ ...initialRepositoriesState });
         setInbox({ ...initialInboxState });
         queuedAutoMerges = new Map();
+        draftSyncedHeads.clear();
         state.setState((prev) => ({
             ...prev,
             pullRequests: {},
@@ -1954,9 +1978,12 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
         };
     }
 
-    /** Anything the reviewer would lose if we silently rewrote the draft onto a new head. */
-    function draftHasPendingWork(draft: Pick<ReviewDraft, "body" | "comments" | "event">): boolean {
-        return draft.comments.length > 0 || Boolean(draft.body.trim()) || draft.event !== "comment";
+    /**
+     * Line comments are the only part of a draft tied to a head: a verdict or a summary still holds
+     * on the new tip, so only pending comments make a moved head stale (informational only).
+     */
+    function draftHasPendingWork(draft: Pick<ReviewDraft, "comments">): boolean {
+        return draft.comments.length > 0;
     }
 
     function viewerLogin(): string | null {
@@ -1990,10 +2017,9 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
     }
 
     /**
-     * Load a draft from browser storage (or create an empty one) and mark it stale when the live
-     * head has moved past the SHA the comments were written against. An empty stored head means
-     * the draft was staged before the PR detail arrived — bind it to the live tip, do not stale it.
-     * Empty drafts (nothing pending) silently rebind to the new tip — no false “head moved” banner.
+     * Fold the viewer's GitHub pending review into the draft. `headSha` becomes the review's commit and
+     * `stale` says that commit is behind the live head while comments are pending. Informational only:
+     * GitHub still accepts the review, and new comments, after a push.
      */
     async function mergeDraftWithGithubPendingReview(
         detail: PullRequestDetail,
@@ -2007,10 +2033,16 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
         try {
             const token = requireToken();
             const pending = await github.getViewerPendingReview(token, detail.repository, detail.number, login);
+            // Comments that never reached GitHub are the only ones a missing pending review cannot explain.
+            const localOnly = draft.comments.filter((comment) => !comment.githubCommentId);
             if (!pending) {
-                return draft.githubReviewId
-                    ? { ...draft, githubReviewId: undefined, githubReviewNodeId: undefined }
-                    : draft;
+                // Submitted or deleted elsewhere: comments it held are gone with it.
+                return {
+                    ...draft,
+                    githubReviewId: undefined,
+                    githubReviewNodeId: undefined,
+                    comments: localOnly.length === draft.comments.length ? draft.comments : localOnly,
+                };
             }
 
             const remoteRows = await github.listPendingReviewComments(
@@ -2020,35 +2052,41 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
                 pending.reviewId,
             );
             const remoteComments: Array<PendingLineComment> = remoteRows.map((row) => ({
-                id: `gh-${row.id}`,
+                // Keep the id the UI already holds, so an edit or removal started with it still lands.
+                id: draft.comments.find((comment) => comment.githubCommentId === row.id)?.id ?? `gh-${row.id}`,
                 path: row.path,
                 line: row.line,
                 side: row.side,
+                startLine: row.startLine,
+                startSide: row.startSide,
                 body: row.body,
+                ...(row.outdated ? { outdated: true } : {}),
                 githubCommentId: row.id,
                 githubCommentNodeId: row.nodeId,
             }));
-            const localOnly = draft.comments.filter((comment) => !comment.githubCommentId);
-            const mergedComments = [
+            // A local comment matching a remote one in every field was uploaded before its id was saved.
+            const comments = [
                 ...remoteComments,
                 ...localOnly.filter(
                     (local) =>
                         !remoteComments.some(
                             (remote) =>
-                                remote.path === local.path && remote.line === local.line && remote.side === local.side,
+                                remote.path === local.path &&
+                                remote.line === local.line &&
+                                remote.side === local.side &&
+                                remote.body === local.body,
                         ),
                 ),
             ];
             const headMoved = pending.commitId !== detail.headSha;
-            const comments = mergedComments.length > 0 ? mergedComments : draft.comments;
 
             return {
                 ...draft,
                 githubReviewId: pending.reviewId,
                 githubReviewNodeId: pending.reviewNodeId,
                 body: draft.body.trim() ? draft.body : pending.body,
-                headSha: headMoved && draftHasPendingWork({ ...draft, comments }) ? pending.commitId : detail.headSha,
-                stale: headMoved && draftHasPendingWork({ ...draft, comments }),
+                headSha: headMoved && draftHasPendingWork({ comments }) ? pending.commitId : detail.headSha,
+                stale: headMoved && draftHasPendingWork({ comments }),
                 comments,
             };
         } catch {
@@ -2093,30 +2131,31 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
         const stored = login
             ? await readJson<ReviewDraft>(draftStorageKey(login, detail.repository, detail.number))
             : null;
-        const base = stored ?? emptyDraft(detail.repository, detail.number, detail.headSha);
-        const boundHead = Boolean(stored?.headSha);
-        const headMoved = boundHead && stored!.headSha !== detail.headSha;
-        const hasWork = draftHasPendingWork(base);
-
-        if (headMoved && !hasWork) {
-            const draft = await mergeDraftWithGithubPendingReview(
-                detail,
-                emptyDraft(detail.repository, detail.number, detail.headSha),
-            );
-            return { draft, persist: true };
-        }
-
+        const base = stored
+            ? {
+                  ...stored,
+                  // Drafts saved before multi-line comments existed.
+                  comments: stored.comments.map((comment) => ({
+                      ...comment,
+                      startLine: comment.startLine ?? null,
+                      startSide: comment.startSide ?? null,
+                  })),
+              }
+            : emptyDraft(detail.repository, detail.number, detail.headSha);
+        // Only GitHub's pending review is pinned to a commit; without one the draft follows the live head.
         const draft = await mergeDraftWithGithubPendingReview(detail, {
             ...base,
             repository: detail.repository,
             number: detail.number,
-            stale: headMoved && hasWork,
-            headSha: headMoved && hasWork ? stored!.headSha : boundHead ? stored!.headSha : detail.headSha,
+            headSha: detail.headSha,
+            stale: false,
         });
 
         return {
             draft,
-            persist: (Boolean(stored) && !boundHead && draft.comments.length > 0) || Boolean(draft.githubReviewId),
+            persist:
+                Boolean(draft.githubReviewId) ||
+                (stored != null && (stored.headSha !== draft.headSha || stored.stale !== draft.stale)),
         };
     }
 
@@ -2128,13 +2167,20 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
             return;
         }
 
+        const key = pullRequestKey(detail.repository, detail.number);
         const stamp = writes.stamp(pullRequest);
-        const { draft, persist } = await draftFromHead(detail);
+        const before = state.state.reviewDrafts[key];
+        draftSyncedHeads.set(key, detail.headSha);
+        const synced = await draftFromHead(detail);
         if (writes.stamp(pullRequest) !== stamp) {
             return;
         }
 
-        const key = pullRequestKey(detail.repository, detail.number);
+        // A summary typed or a verdict picked while GitHub answered wins over what it returned.
+        const live = state.state.reviewDrafts[key];
+        const edited = live && live !== before;
+        const draft = edited ? { ...synced.draft, body: live.body, event: live.event } : synced.draft;
+        const persist = synced.persist || Boolean(edited);
         state.setState((prev) => ({ ...prev, reviewDrafts: { ...prev.reviewDrafts, [key]: draft } }));
         if (persist) {
             await persistDraft(draft);
@@ -2250,7 +2296,7 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
     async function addPendingComment(
         repository: string,
         number: number,
-        input: { path: string; line: number; side: DiffSide; body: string },
+        input: LineCommentInput,
     ): Promise<PendingLineComment> {
         const key = pullRequestKey(repository, number);
         const hadDraft = Boolean(state.state.reviewDrafts[key]);
@@ -2260,6 +2306,7 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
             path: input.path,
             line: input.line,
             side: input.side,
+            ...commentRange(input),
             body: input.body,
         };
         const painted: ReviewDraft = {
@@ -2311,6 +2358,8 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
                     path: current.path,
                     line: current.line,
                     side: current.side,
+                    startLine: current.startLine,
+                    startSide: current.startSide,
                     body: current.body,
                 });
                 stagedCommentNodeIds.set(comment.id, commentNodeId);
@@ -2428,19 +2477,46 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
         );
     }
 
-    /** Drop a stale or unwanted draft so the reviewer can start clean against the current head. */
+    /**
+     * Drop a stale or unwanted draft so the reviewer can start clean against the current head. The
+     * viewer's GitHub pending review goes too, or the next sync would bring the draft back.
+     */
     async function discardReviewDraft(repository: string, number: number): Promise<void> {
+        const key = pullRequestKey(repository, number);
+        const previous = state.state.reviewDrafts[key];
         const headSha = resolvePullRequestDetail(repository, number)?.headSha ?? "";
         await persistDraft(emptyDraft(repository, number, headSha));
+
+        return writes.enqueue(
+            { repository, number },
+            async () => {
+                const token = requireToken();
+                const login = viewerLogin();
+                // Queued behind uploads, so a comment still in flight is in the review we look up.
+                const reviewId =
+                    (login
+                        ? (await github.getViewerPendingReview(token, repository, number, login))?.reviewId
+                        : null) ?? previous?.githubReviewId;
+                if (reviewId) {
+                    await github.deletePendingReview(token, repository, number, reviewId);
+                }
+            },
+            {
+                refresh: { reloadReviewSurfaces: true },
+                onFailure: async () => {
+                    if (previous) {
+                        await persistDraft(previous);
+                    }
+                },
+            },
+        );
     }
 
     function reviewBlockedReason(draft: ReviewDraft, detail: PullRequestDetail | null): string | null {
         if (!detail) {
             return "Load the pull request before submitting a review.";
         }
-        if (draft.stale || draft.headSha !== detail.headSha) {
-            return "This draft was written against an older head commit. Discard it and review the new tip.";
-        }
+        // A stale draft still submits, as on GitHub: comments whose lines changed just become outdated.
         if (!draft.body.trim() && draft.comments.length === 0 && draft.event === "comment") {
             return "Add a comment or a summary before submitting a review.";
         }
@@ -2462,19 +2538,25 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
             optimisticThread(author, { ...comment, id: optimisticThreadId(comment.id) }),
         );
         const threadIds = new Set(threads.map((thread) => thread.id));
+        // GitHub already lists the viewer's pending threads; the sending copies stand in for them.
+        const syncedIds = new Set(draft.comments.flatMap((comment) => comment.githubCommentId ?? []));
+        const replaced = resolveReviewThreadItems(key).filter((thread) =>
+            thread.comments.some((comment) => syncedIds.has(comment.databaseId)),
+        );
+        const replacedIds = new Set(replaced.map((thread) => thread.id));
         const reviewItem = optimisticReviewItem(
             { login: author.login, avatarUrl: author.avatarUrl },
             draft.event,
             draft.body,
         );
 
-        patchReviewThreads(key, (items) => [...items, ...threads]);
+        patchReviewThreads(key, (items) => [...items.filter((thread) => !replacedIds.has(thread.id)), ...threads]);
         patchConversation(key, (items) => [...items, reviewItem]);
         patchPullRequestDetail(repository, number, (current) => withViewerReview(current, author.login, draft.event));
         patchInboxRow(withViewerReview(detail, author.login, draft.event));
 
         return () => {
-            patchReviewThreads(key, (items) => items.filter((thread) => !threadIds.has(thread.id)));
+            patchReviewThreads(key, (items) => [...items.filter((thread) => !threadIds.has(thread.id)), ...replaced]);
             patchConversation(key, (items) => items.filter((item) => item.id !== reviewItem.id));
             patchPullRequestDetail(repository, number, (current) => ({
                 ...current,
@@ -2508,6 +2590,8 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
                 path: comment.path,
                 line: comment.line,
                 side: comment.side,
+                startLine: comment.startLine,
+                startSide: comment.startSide,
                 body: comment.body,
             });
             // Kept as we go, so a retry after a later failure does not post this one twice.
@@ -2561,7 +2645,14 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
                     githubReviewId: submission.githubReviewId,
                     comments: submission.githubReviewId
                         ? []
-                        : submission.comments.map(({ path, line, side, body }) => ({ path, line, side, body })),
+                        : submission.comments.map(({ path, line, side, startLine, startSide, body }) => ({
+                              path,
+                              line,
+                              side,
+                              startLine,
+                              startSide,
+                              body,
+                          })),
                 });
 
                 reviewSubmissions.delete(key);
@@ -2589,11 +2680,7 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
     }
 
     /** Publish one line comment immediately as a Comment review (does not touch the staged draft). */
-    async function addSingleLineComment(
-        repository: string,
-        number: number,
-        input: { path: string; line: number; side: DiffSide; body: string },
-    ): Promise<void> {
+    async function addSingleLineComment(repository: string, number: number, input: LineCommentInput): Promise<void> {
         const detail = resolvePullRequestDetail(repository, number);
         if (!detail) {
             throw new EasyReviewError("unknown", "Load the pull request before commenting.");
@@ -2611,7 +2698,8 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
         }
 
         const key = pullRequestKey(repository, number);
-        const thread = optimisticThread(author, { ...input, body });
+        const range = commentRange(input);
+        const thread = optimisticThread(author, { ...input, ...range, body });
         patchReviewThreads(key, (items) => [...items, thread]);
 
         return writes.enqueue(
@@ -2623,6 +2711,7 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
                     path: input.path,
                     line: input.line,
                     side: input.side,
+                    ...range,
                 });
             },
             {
@@ -2834,12 +2923,17 @@ export function createEasyReviewSession({ github, queryClient, store, oauth }: E
     }
 
     /** Overview from GitHub, or what is on screen if the response could predate a write in flight. */
-    function readPullRequestDetail(repository: string, number: number): Promise<PullRequestDetail> {
-        return writes.readAround(
+    async function readPullRequestDetail(repository: string, number: number): Promise<PullRequestDetail> {
+        const detail = await writes.readAround(
             { repository, number },
             async () => decoratePullRequestDetail(await github.getPullRequest(requireToken(), repository, number)),
             () => resolvePullRequestDetail(repository, number) ?? undefined,
         );
+        if (draftSyncedHeads.get(pullRequestKey(repository, number)) !== detail.headSha) {
+            // Not awaited: the overview paints first, the draft (and GitHub's pending review) follows.
+            void syncDraftWithHead(detail).catch(() => undefined);
+        }
+        return detail;
     }
 
     function getConversationComments(repository: string, number: number): ConversationCommentsState {

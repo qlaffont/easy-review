@@ -5,7 +5,6 @@ import type {
     ListPullRequestsOptions,
 } from "#/lib/session/ports.ts";
 import type {
-    CommentableLines,
     CheckState,
     CommitSignature,
     ContentEdit,
@@ -900,7 +899,7 @@ export function createGithubHttpClient(
             const [owner = "", name = ""] = repository.split("/");
             const files: Array<PullRequestFile> = [];
             let cursor: string | null = null;
-            const commentable = commentableLinesByPath(token, owner, name, number);
+            const commentable = patchesByPath(token, owner, name, number);
 
             for (let page = 0; page < FILES_PAGE_LIMIT; page++) {
                 const data: PullRequestFilesQuery = await graphql<PullRequestFilesQuery>(
@@ -935,10 +934,10 @@ export function createGithubHttpClient(
                 cursor = connection.pageInfo.endCursor;
             }
 
-            const linesByPath = await commentable;
+            const patches = await commentable;
             return files.map((file) => {
-                const commentableLines = linesByPath.get(file.path);
-                return commentableLines ? { ...file, commentableLines } : file;
+                const patch = patches.get(file.path);
+                return patch ? { ...file, commentableLines: parseCommentableLines(patch), patch } : file;
             });
         },
 
@@ -1244,12 +1243,16 @@ export function createGithubHttpClient(
                 commit_id: input.headSha,
                 event,
                 body: input.body,
-                comments: input.comments.map((comment) => ({
-                    path: comment.path,
-                    line: comment.line,
-                    side: comment.side,
-                    body: comment.body,
-                })),
+                comments: input.comments.map((comment) => {
+                    const range = multiLineStart(comment);
+                    return {
+                        path: comment.path,
+                        line: comment.line,
+                        side: comment.side,
+                        ...(range ? { start_line: range.startLine, start_side: range.startSide } : {}),
+                        body: comment.body,
+                    };
+                }),
             });
         },
 
@@ -1286,6 +1289,7 @@ export function createGithubHttpClient(
                                 path: input.path,
                                 line: input.line,
                                 side: input.side,
+                                ...multiLineStart(input),
                                 body: input.body,
                             },
                         ],
@@ -1314,6 +1318,7 @@ export function createGithubHttpClient(
                     path: input.path,
                     line: input.line,
                     side: input.side,
+                    ...multiLineStart(input),
                 },
             });
 
@@ -1718,18 +1723,14 @@ export function createGithubHttpClient(
 
         async getViewerPendingReview(token, repository, number, viewerLogin) {
             const [owner = "", name = ""] = repository.split("/");
-            const rows = (await restJson(
-                token,
-                "GET",
-                `/repos/${owner}/${name}/pulls/${number}/reviews?per_page=100`,
-            )) as Array<{
+            const rows = await restPages<{
                 id: number;
                 node_id: string;
                 user: { login: string } | null;
                 state: string;
                 body: string;
                 commit_id: string;
-            }>;
+            }>(token, `/repos/${owner}/${name}/pulls/${number}/reviews?per_page=100`);
             const pending = rows.find((row) => row.user?.login === viewerLogin && row.state === "PENDING");
             if (!pending) {
                 return null;
@@ -1761,12 +1762,14 @@ export function createGithubHttpClient(
 
         async addPendingReviewComment(token, repository, number, input) {
             const [owner = "", name = ""] = repository.split("/");
+            const range = multiLineStart(input);
             const created = (await restJson(token, "POST", `/repos/${owner}/${name}/pulls/${number}/comments`, {
                 body: input.body,
                 commit_id: input.headSha,
                 path: input.path,
                 line: input.line,
                 side: input.side,
+                ...(range ? { start_line: range.startLine, start_side: range.startSide } : {}),
                 pull_request_review_id: input.reviewId,
             })) as { id: number };
             return { commentId: created.id };
@@ -1774,28 +1777,45 @@ export function createGithubHttpClient(
 
         async listPendingReviewComments(token, repository, number, reviewId) {
             const [owner = "", name = ""] = repository.split("/");
-            const rows = (await restJson(
-                token,
-                "GET",
-                `/repos/${owner}/${name}/pulls/${number}/reviews/${reviewId}/comments?per_page=100`,
-            )) as Array<{
+            const rows = await restPages<{
                 id: number;
                 node_id: string;
                 path: string;
                 line: number | null;
+                original_line: number | null;
                 side: string | null;
+                start_line: number | null;
+                start_side: string | null;
+                in_reply_to_id?: number | null;
                 body: string;
-            }>;
+            }>(token, `/repos/${owner}/${name}/pulls/${number}/reviews/${reviewId}/comments?per_page=100`);
+            // Replies belong to the thread they answer, not to a new line comment.
             return rows
-                .filter((row) => row.line != null)
+                .filter((row) => row.in_reply_to_id == null)
                 .map((row) => ({
                     id: row.id,
                     nodeId: row.node_id,
                     path: row.path,
-                    line: row.line!,
+                    line: row.line ?? row.original_line ?? 0,
                     side: (row.side === "LEFT" ? "LEFT" : "RIGHT") as DiffSide,
+                    startLine: row.line == null ? null : (row.start_line ?? null),
+                    startSide:
+                        row.line == null || row.start_line == null
+                            ? null
+                            : ((row.start_side === "LEFT" ? "LEFT" : "RIGHT") as DiffSide),
                     body: row.body,
+                    outdated: row.line == null,
                 }));
+        },
+
+        async deletePendingReview(token, repository, number, reviewId) {
+            const [owner = "", name = ""] = repository.split("/");
+            const path = `/repos/${owner}/${name}/pulls/${number}/reviews/${reviewId}`;
+            const response = await rest(token, path, undefined, "DELETE");
+            // 404: already gone. 422: no longer pending (submitted elsewhere). Nothing left to discard.
+            if (!response.ok && response.status !== 404 && response.status !== 422) {
+                throw await errorFromResponse(response);
+            }
         },
 
         async updatePendingReviewComment(token, commentNodeId, body) {
@@ -2444,9 +2464,30 @@ export function createGithubHttpClient(
         });
     }
 
-    async function rest(token: string, path: string, accept = "application/vnd.github+json"): Promise<Response> {
+    /** Every row of a paginated REST list (GitHub caps `per_page` at 100). */
+    async function restPages<TRow>(token: string, firstPath: string): Promise<Array<TRow>> {
+        const rows: Array<TRow> = [];
+        let path: string | null = firstPath;
+        for (let page = 0; page < 30 && path; page++) {
+            const response = await rest(token, path);
+            if (!response.ok) {
+                throw await errorFromResponse(response);
+            }
+            rows.push(...((await response.json()) as Array<TRow>));
+            path = nextRestPath(response.headers.get("link"));
+        }
+        return rows;
+    }
+
+    async function rest(
+        token: string,
+        path: string,
+        accept = "application/vnd.github+json",
+        method = "GET",
+    ): Promise<Response> {
         try {
             const response = await fetchImpl(`${REST_URL}${path}`, {
+                method,
                 headers: {
                     ...authorizationHeaders(token),
                     accept,
@@ -2495,16 +2536,16 @@ export function createGithubHttpClient(
     }
 
     /**
-     * Lines GitHub accepts review comments on, per path, from the REST patch hunks. Best effort:
-     * a failure or a file without a patch (too large) leaves that file unrestricted.
+     * GitHub's unified patch per path (REST `pulls/files`), which also says where review comments are
+     * accepted. Best effort: a failure or a file without a patch (too large) leaves that file unrestricted.
      */
-    async function commentableLinesByPath(
+    async function patchesByPath(
         token: string,
         owner: string,
         name: string,
         number: number,
-    ): Promise<Map<string, CommentableLines>> {
-        const byPath = new Map<string, CommentableLines>();
+    ): Promise<Map<string, string>> {
+        const byPath = new Map<string, string>();
         let path: string | null = `/repos/${owner}/${name}/pulls/${number}/files?per_page=${FILES_PAGE_SIZE}`;
 
         try {
@@ -2519,7 +2560,7 @@ export function createGithubHttpClient(
                 }
                 for (const row of rows as Array<{ filename?: unknown; patch?: unknown }>) {
                     if (typeof row.filename === "string" && typeof row.patch === "string") {
-                        byPath.set(row.filename, parseCommentableLines(row.patch));
+                        byPath.set(row.filename, row.patch);
                     }
                 }
                 path = nextRestPath(response.headers.get("link"));
@@ -5102,6 +5143,22 @@ function toPullRequestComment(node: RestIssueCommentNode): PullRequestComment {
     };
 }
 
+/** GitHub rejects a range that starts where it ends, so a single line sends no start. */
+function multiLineStart(input: {
+    line: number;
+    side: DiffSide;
+    startLine?: number | null;
+    startSide?: DiffSide | null;
+}): { startLine: number; startSide: DiffSide } | null {
+    if (input.startLine == null) {
+        return null;
+    }
+    const startSide = input.startSide ?? input.side;
+    return input.startLine === input.line && startSide === input.side
+        ? null
+        : { startLine: input.startLine, startSide };
+}
+
 /** Follow GitHub's Link header to the next REST page; returns a path relative to `REST_URL`. */
 function nextRestPath(linkHeader: string | null): string | null {
     if (!linkHeader) {
@@ -5134,8 +5191,11 @@ type ReviewThreadNode = {
     isResolved: boolean;
     isOutdated: boolean;
     path: string;
+    subjectType: "LINE" | "FILE" | null;
     startLine: number | null;
+    startDiffSide: "LEFT" | "RIGHT" | null;
     line: number | null;
+    originalLine: number | null;
     diffSide: "LEFT" | "RIGHT" | null;
     comments: { nodes: Array<ReviewThreadCommentNode> };
 };
@@ -5161,10 +5221,13 @@ const REVIEW_THREADS_QUERY = `
                         isResolved
                         isOutdated
                         path
+                        subjectType
                         startLine
+                        startDiffSide
                         line
+                        originalLine
                         diffSide
-                        comments(first: 50) {
+                        comments(first: 100) {
                             nodes {
                                 id
                                 databaseId
@@ -5371,8 +5434,11 @@ function toReviewThread(node: ReviewThreadNode): ReviewThread | null {
         id: node.id,
         path: node.path,
         startLine: node.startLine,
+        startSide: node.startDiffSide,
         line: node.line,
+        originalLine: node.originalLine,
         side: node.diffSide,
+        subjectType: node.subjectType === "FILE" ? "file" : "line",
         isResolved: node.isResolved,
         isOutdated: node.isOutdated,
         diffHunk: node.comments.nodes[0]?.diffHunk ?? null,

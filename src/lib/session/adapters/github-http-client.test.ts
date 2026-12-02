@@ -1429,9 +1429,9 @@ describe("commentable lines", () => {
 
         const files = await github.listPullRequestFiles("token", "acme/api", 1);
 
-        expect(files.map((file) => [file.path, file.commentableLines])).toEqual([
-            ["a.yaml", { left: [[6, 11]], right: [[6, 12]] }],
-            ["huge.json", undefined],
+        expect(files.map((file) => [file.path, file.commentableLines, file.patch])).toEqual([
+            ["a.yaml", { left: [[6, 11]], right: [[6, 12]] }, "@@ -6,6 +6,7 @@\n+  - b"],
+            ["huge.json", undefined, undefined],
         ]);
     });
 
@@ -1485,8 +1485,92 @@ describe("pending review comments", () => {
                 path: "src/a.ts",
                 line: 14,
                 side: "RIGHT",
+                startLine: null,
+                startSide: null,
                 body: "Keep this pending.",
+                outdated: false,
             },
+        ]);
+    });
+
+    it("reads every page, ranges and outdated rows, and leaves replies out", async () => {
+        const github = createGithubHttpClient(async (input) => {
+            const url = String(input);
+            if (!url.includes("page=2")) {
+                return Response.json(
+                    [
+                        {
+                            id: 1,
+                            node_id: "N1",
+                            path: "a.ts",
+                            line: 9,
+                            side: "RIGHT",
+                            start_line: 5,
+                            start_side: "RIGHT",
+                            body: "range",
+                        },
+                        {
+                            id: 2,
+                            node_id: "N2",
+                            path: "a.ts",
+                            line: 9,
+                            side: "RIGHT",
+                            in_reply_to_id: 77,
+                            body: "reply",
+                        },
+                    ],
+                    { headers: { link: `<${url}&page=2>; rel="next"` } },
+                );
+            }
+            return Response.json([
+                { id: 3, node_id: "N3", path: "b.ts", line: null, original_line: 4, side: "LEFT", body: "gone" },
+            ]);
+        });
+
+        const comments = await github.listPendingReviewComments("token", "acme/api", 1, 42);
+
+        expect(comments).toEqual([
+            expect.objectContaining({ id: 1, line: 9, startLine: 5, startSide: "RIGHT", outdated: false }),
+            expect.objectContaining({ id: 3, line: 4, side: "LEFT", startLine: null, outdated: true }),
+        ]);
+    });
+
+    it("finds the viewer's pending review past the first page of reviews", async () => {
+        const github = createGithubHttpClient(async (input) => {
+            const url = String(input);
+            if (!url.includes("page=2")) {
+                return Response.json(
+                    [{ id: 1, node_id: "R1", user: { login: "hubot" }, state: "PENDING", body: "", commit_id: "a" }],
+                    { headers: { link: `<${url}&page=2>; rel="next"` } },
+                );
+            }
+            return Response.json([
+                { id: 2, node_id: "R2", user: { login: "quentin" }, state: "PENDING", body: "b", commit_id: "c" },
+            ]);
+        });
+
+        await expect(github.getViewerPendingReview("token", "acme/api", 1, "quentin")).resolves.toEqual({
+            reviewId: 2,
+            reviewNodeId: "R2",
+            body: "b",
+            commitId: "c",
+        });
+    });
+
+    it("deletes the pending review, and treats one already gone as deleted", async () => {
+        const requests: Array<{ url: string; method: string | undefined }> = [];
+        const statuses = [204, 404];
+        const github = createGithubHttpClient(async (input, init) => {
+            requests.push({ url: String(input), method: init?.method });
+            return new Response(null, { status: statuses.shift() });
+        });
+
+        await github.deletePendingReview("token", "acme/api", 1, 42);
+        await github.deletePendingReview("token", "acme/api", 1, 42);
+
+        expect(requests).toEqual([
+            { url: "https://api.github.com/repos/acme/api/pulls/1/reviews/42", method: "DELETE" },
+            { url: "https://api.github.com/repos/acme/api/pulls/1/reviews/42", method: "DELETE" },
         ]);
     });
 
@@ -1580,6 +1664,8 @@ describe("addPullRequestReviewThread", () => {
             path: "src/a.ts",
             line: 10,
             side: "RIGHT",
+            startLine: 10,
+            startSide: "RIGHT",
         });
 
         expect(requests[0]?.query).toContain("EasyReviewAddReviewThread");
@@ -1594,6 +1680,100 @@ describe("addPullRequestReviewThread", () => {
             },
         });
         expect(result).toEqual({ commentId: 7, commentNodeId: "PRRC_pending" });
+    });
+
+    it("sends a multi-line range on every comment path", async () => {
+        const bodies: Array<Record<string, unknown>> = [];
+        const github = createGithubHttpClient(async (_input, init) => {
+            bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+            return Response.json({
+                id: 1,
+                data: {
+                    addPullRequestReview: {
+                        pullRequestReview: { id: "PRR_1", comments: { nodes: [{ id: "C", databaseId: 1 }] } },
+                    },
+                    addPullRequestReviewThread: { thread: { comments: { nodes: [{ id: "C", databaseId: 1 }] } } },
+                },
+            });
+        });
+        const range = { path: "a.ts", line: 9, side: "RIGHT" as const, startLine: 5, startSide: "RIGHT" as const };
+
+        await github.addPullRequestReviewThread("token", { pullRequestNodeId: "PR_1", body: "x", ...range });
+        await github.addPullRequestReviewThread("token", {
+            pullRequestNodeId: "PR_1",
+            pullRequestReviewNodeId: "PRR_1",
+            body: "x",
+            ...range,
+        });
+        await github.addPendingReviewComment("token", "acme/api", 1, {
+            reviewId: 1,
+            headSha: "s",
+            body: "x",
+            ...range,
+        });
+        await github.submitReview("token", {
+            repository: "acme/api",
+            number: 1,
+            headSha: "s",
+            event: "comment",
+            body: "",
+            comments: [{ ...range, body: "x" }],
+        });
+
+        const graphqlInput = (index: number) => (bodies[index]!.variables as { input: Record<string, unknown> }).input;
+        expect((graphqlInput(0).threads as Array<unknown>)[0]).toMatchObject({ startLine: 5, startSide: "RIGHT" });
+        expect(graphqlInput(1)).toMatchObject({ startLine: 5, startSide: "RIGHT" });
+        expect(bodies[2]).toMatchObject({ start_line: 5, start_side: "RIGHT" });
+        expect((bodies[3]!.comments as Array<unknown>)[0]).toMatchObject({ start_line: 5, start_side: "RIGHT" });
+    });
+});
+
+describe("listReviewThreads", () => {
+    it("reads the subject type, original line and range start side", async () => {
+        const github = createGithubHttpClient(async () =>
+            Response.json({
+                data: {
+                    repository: {
+                        pullRequest: {
+                            reviewThreads: {
+                                nodes: [
+                                    {
+                                        id: "T1",
+                                        isResolved: false,
+                                        isOutdated: true,
+                                        path: "a.ts",
+                                        subjectType: "FILE",
+                                        startLine: null,
+                                        startDiffSide: null,
+                                        line: null,
+                                        originalLine: 3,
+                                        diffSide: "RIGHT",
+                                        comments: {
+                                            nodes: [
+                                                {
+                                                    id: "C1",
+                                                    databaseId: 1,
+                                                    url: "u",
+                                                    body: "b",
+                                                    createdAt: "2026-01-01T00:00:00Z",
+                                                    author: { login: "hubot", avatarUrl: null },
+                                                    reactionGroups: [],
+                                                },
+                                            ],
+                                        },
+                                    },
+                                ],
+                                pageInfo: { hasNextPage: false, endCursor: null },
+                            },
+                        },
+                    },
+                },
+            }),
+        );
+
+        const [thread] = await github.listReviewThreads("token", "acme/api", 1);
+
+        expect(thread).toMatchObject({ subjectType: "file", originalLine: 3, startSide: null, line: null });
     });
 });
 

@@ -42,14 +42,25 @@ export function optimisticThreadComment(author: OptimisticAuthor, body: string):
 
 export function optimisticThread(
     author: OptimisticAuthor,
-    input: { id?: string; path: string; line: number; side: DiffSide; body: string },
+    input: {
+        id?: string;
+        path: string;
+        line: number;
+        side: DiffSide;
+        startLine?: number | null;
+        startSide?: DiffSide | null;
+        body: string;
+    },
 ): ReviewThread {
     return {
         id: input.id ?? optimisticId(),
         path: input.path,
-        startLine: null,
+        startLine: input.startLine ?? null,
+        startSide: input.startLine == null ? null : (input.startSide ?? input.side),
         line: input.line,
+        originalLine: input.line,
         side: input.side,
+        subjectType: "line",
         isResolved: false,
         isOutdated: false,
         diffHunk: null,

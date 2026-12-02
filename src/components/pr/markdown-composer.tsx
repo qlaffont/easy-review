@@ -152,6 +152,7 @@ export function MarkdownComposer({
     className,
     footer,
     onSubmitKey,
+    onEscapeKey,
     repository,
     pullRequestNumber,
     mentionUsers,
@@ -170,6 +171,8 @@ export function MarkdownComposer({
     className?: string;
     footer?: ReactNode;
     onSubmitKey?: () => void;
+    /** Escape in the textarea (autocomplete menu closed), e.g. to cancel an inline comment. */
+    onEscapeKey?: () => void;
     /** When set, loads repository assignees for `@` autocomplete. */
     repository?: string;
     /** Required with `repository` to upload pasted/dropped images and videos. */
@@ -343,6 +346,12 @@ export function MarkdownComposer({
             return;
         }
 
+        if (event.key === "Escape" && onEscapeKey) {
+            event.preventDefault();
+            onEscapeKey();
+            return;
+        }
+
         if (!(event.metaKey || event.ctrlKey) || event.altKey) {
             return;
         }
@@ -404,6 +413,8 @@ export function MarkdownComposer({
         }
 
         setTab("write");
+        // The textarea is disabled while uploading, which drops focus to the page.
+        requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
     }
 
     function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
