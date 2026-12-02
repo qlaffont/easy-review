@@ -134,6 +134,7 @@ export function FileDiffViewer({
     onRemovePending,
     onUpdatePending,
     onReplyToThread,
+    hasPendingReview,
 }: {
     path: string;
     file: PullRequestFile | null;
@@ -167,6 +168,8 @@ export function FileDiffViewer({
     onRemovePending: (commentId: string) => Promise<void>;
     onUpdatePending: (commentId: string, body: string) => Promise<void>;
     onReplyToThread: (threadId: string, body: string) => Promise<void>;
+    /** Any pending comment on the PR, not just this file: GitHub allows one pending review per PR. */
+    hasPendingReview: boolean;
 }) {
     const [compose, setCompose] = useState<LineTarget | null>(null);
     const [draftBody, setDraftBody] = useState("");
@@ -382,7 +385,7 @@ export function FileDiffViewer({
                             noteValue={noteValue}
                             canSuggest={canSuggest}
                             canSave={canSave}
-                            hasPendingReview={pendingComments.length > 0}
+                            hasPendingReview={hasPendingReview}
                             onNoteChange={setDraftBody}
                             onCancelCompose={resetComposer}
                             onSaveCompose={(mode) => void saveComment(mode)}
@@ -775,16 +778,19 @@ function LineCommentComposer({
                                 <Button type="button" size="sm" variant="outline" className="h-7" onClick={onCancel}>
                                     Cancel
                                 </Button>
-                                <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7"
-                                    disabled={!canSave || disabled}
-                                    onClick={() => onSave("single")}
-                                >
-                                    Add single comment
-                                </Button>
+                                {/* GitHub rejects a single comment while the viewer has a pending review. */}
+                                {hasPendingReview ? null : (
+                                    <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        className="h-7"
+                                        disabled={!canSave || disabled}
+                                        onClick={() => onSave("single")}
+                                    >
+                                        Add single comment
+                                    </Button>
+                                )}
                                 <Button
                                     type="button"
                                     size="sm"

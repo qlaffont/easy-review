@@ -608,6 +608,7 @@ export function ReviewChanges({
                                         isLoading={diffPending}
                                         error={activeDiffError}
                                         pendingComments={pendingOnFile}
+                                        hasPendingReview={draft.comments.length > 0}
                                         threads={threadsOnFile}
                                         viewerLogin={viewer?.login ?? null}
                                         viewerAvatarUrl={viewer?.avatarUrl ?? null}
