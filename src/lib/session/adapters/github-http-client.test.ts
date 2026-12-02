@@ -1378,6 +1378,25 @@ describe("REST validation errors", () => {
         });
     });
 
+    it("surfaces string and field/code details GitHub sends without a message", async () => {
+        const github = createGithubHttpClient(async () =>
+            Response.json(
+                {
+                    message: "Validation Failed",
+                    errors: [
+                        "Review cannot be submitted",
+                        { resource: "PullRequestReview", field: "body", code: "missing_field" },
+                    ],
+                },
+                { status: 422 },
+            ),
+        );
+
+        await expect(
+            github.submitPendingReview("token", "acme/api", 1, 42, "request-changes", ""),
+        ).rejects.toMatchObject({ message: "Validation Failed Review cannot be submitted body missing field" });
+    });
+
     it("rewrites bare Unprocessable Entity into actionable guidance", async () => {
         const github = createGithubHttpClient(
             async () =>
@@ -1454,84 +1473,95 @@ describe("commentable lines", () => {
 });
 
 describe("pending review comments", () => {
-    it("loads comments from the review-scoped endpoint", async () => {
-        const requestedUrls: Array<string> = [];
-        const github = createGithubHttpClient(async (input) => {
-            requestedUrls.push(String(input));
-            return new Response(
-                JSON.stringify([
-                    {
-                        id: 7,
-                        node_id: "PRRC_pending",
-                        path: "src/a.ts",
-                        line: 14,
-                        side: "RIGHT",
-                        body: "Keep this pending.",
-                    },
-                ]),
-                { status: 200, headers: { "content-type": "application/json" } },
-            );
-        });
-
-        const comments = await github.listPendingReviewComments("token", "acme/api", 1, 42);
-
-        expect(requestedUrls).toEqual([
-            "https://api.github.com/repos/acme/api/pulls/1/reviews/42/comments?per_page=100",
-        ]);
-        expect(comments).toEqual([
-            {
-                id: 7,
-                nodeId: "PRRC_pending",
-                path: "src/a.ts",
-                line: 14,
-                side: "RIGHT",
-                startLine: null,
-                startSide: null,
-                body: "Keep this pending.",
-                outdated: false,
+    function threadNode(
+        databaseIds: Array<number>,
+        place: {
+            line: number | null;
+            originalLine: number;
+            side: "LEFT" | "RIGHT";
+            startLine?: number;
+            outdated?: boolean;
+        },
+    ) {
+        return {
+            id: `T${databaseIds[0]}`,
+            isResolved: false,
+            isOutdated: place.outdated ?? false,
+            path: "a.ts",
+            subjectType: "LINE",
+            startLine: place.startLine ?? null,
+            startDiffSide: place.startLine ? place.side : null,
+            line: place.line,
+            originalLine: place.originalLine,
+            diffSide: place.side,
+            comments: {
+                nodes: databaseIds.map((databaseId) => ({
+                    id: `C${databaseId}`,
+                    databaseId,
+                    url: "u",
+                    body: "b",
+                    createdAt: "2026-01-01T00:00:00Z",
+                    author: { login: "hubot", avatarUrl: null },
+                    reactionGroups: [],
+                })),
             },
-        ]);
-    });
+        };
+    }
 
-    it("reads every page, ranges and outdated rows, and leaves replies out", async () => {
+    it("places comments from their threads, since the review-scoped REST rows carry no line", async () => {
         const github = createGithubHttpClient(async (input) => {
             const url = String(input);
-            if (!url.includes("page=2")) {
-                return Response.json(
-                    [
-                        {
-                            id: 1,
-                            node_id: "N1",
-                            path: "a.ts",
-                            line: 9,
-                            side: "RIGHT",
-                            start_line: 5,
-                            start_side: "RIGHT",
-                            body: "range",
+            if (url.includes("/graphql")) {
+                return Response.json({
+                    data: {
+                        repository: {
+                            pullRequest: {
+                                reviewThreads: {
+                                    nodes: [
+                                        threadNode([1], { line: 9, originalLine: 9, side: "RIGHT", startLine: 5 }),
+                                        threadNode([50, 2], { line: 9, originalLine: 9, side: "RIGHT" }),
+                                        threadNode([3], { line: null, originalLine: 4, side: "LEFT", outdated: true }),
+                                    ],
+                                    pageInfo: { hasNextPage: false, endCursor: null },
+                                },
+                            },
                         },
-                        {
-                            id: 2,
-                            node_id: "N2",
-                            path: "a.ts",
-                            line: 9,
-                            side: "RIGHT",
-                            in_reply_to_id: 77,
-                            body: "reply",
-                        },
-                    ],
-                    { headers: { link: `<${url}&page=2>; rel="next"` } },
-                );
+                    },
+                });
             }
-            return Response.json([
-                { id: 3, node_id: "N3", path: "b.ts", line: null, original_line: 4, side: "LEFT", body: "gone" },
-            ]);
+            // GitHub's real shape: position fields only, no line/side/start_line.
+            const row = (id: number) => ({ id, node_id: `N${id}`, path: "a.ts", position: 7, body: `c${id}` });
+            if (!url.includes("page=2")) {
+                return Response.json([row(1), row(2)], { headers: { link: `<${url}&page=2>; rel="next"` } });
+            }
+            return Response.json([row(3)]);
         });
 
         const comments = await github.listPendingReviewComments("token", "acme/api", 1, 42);
 
         expect(comments).toEqual([
-            expect.objectContaining({ id: 1, line: 9, startLine: 5, startSide: "RIGHT", outdated: false }),
-            expect.objectContaining({ id: 3, line: 4, side: "LEFT", startLine: null, outdated: true }),
+            {
+                id: 1,
+                nodeId: "N1",
+                path: "a.ts",
+                line: 9,
+                side: "RIGHT",
+                startLine: 5,
+                startSide: "RIGHT",
+                body: "c1",
+                outdated: false,
+            },
+            {
+                id: 3,
+                nodeId: "N3",
+                path: "a.ts",
+                line: 4,
+                side: "LEFT",
+                startLine: null,
+                startSide: null,
+                body: "c3",
+                outdated: true,
+            },
         ]);
     });
 

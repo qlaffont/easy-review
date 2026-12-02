@@ -142,15 +142,20 @@ async function readRestErrorDetail(response: Response): Promise<string | null> {
     try {
         const body = (await response.json()) as {
             message?: string;
-            errors?: Array<{ message?: string }>;
+            errors?: Array<string | { message?: string; field?: string; code?: string }>;
         };
         const parts: string[] = [];
         if (body.message?.trim()) {
             parts.push(humanizeGithubMessage(body.message.trim()));
         }
+        // GitHub sends 422 details as plain strings or as { field, code } without a message.
         for (const entry of body.errors ?? []) {
-            if (entry.message?.trim()) {
-                parts.push(entry.message.trim());
+            const text =
+                typeof entry === "string"
+                    ? entry
+                    : (entry.message ?? [entry.field, entry.code?.replaceAll("_", " ")].filter(Boolean).join(" "));
+            if (text.trim()) {
+                parts.push(text.trim());
             }
         }
         if (parts.length === 0) {
@@ -1054,43 +1059,7 @@ export function createGithubHttpClient(
             return buildFileDiff({ path, before: before?.bytes ?? null, after: after?.bytes ?? null }, { force });
         },
 
-        async listReviewThreads(token, repository, number) {
-            const [owner = "", name = ""] = repository.split("/");
-            const threads: Array<ReviewThread> = [];
-            let cursor: string | null = null;
-
-            for (let page = 0; page < 20; page++) {
-                const data: ReviewThreadsQuery = await graphql<ReviewThreadsQuery>(token, REVIEW_THREADS_QUERY, {
-                    owner,
-                    name,
-                    number,
-                    cursor,
-                });
-                const connection = data.repository?.pullRequest?.reviewThreads;
-
-                if (!connection) {
-                    throw new EasyReviewError(
-                        "not-found",
-                        `${repository}#${number} does not exist, or this session cannot see it.`,
-                    );
-                }
-
-                for (const node of connection.nodes) {
-                    const thread = toReviewThread(node);
-                    if (thread) {
-                        threads.push(thread);
-                    }
-                }
-
-                if (!connection.pageInfo.hasNextPage) {
-                    break;
-                }
-
-                cursor = connection.pageInfo.endCursor;
-            }
-
-            return threads;
-        },
+        listReviewThreads,
 
         async listPullRequestComments(token, repository, number) {
             const [owner = "", name = ""] = repository.split("/");
@@ -1789,9 +1758,31 @@ export function createGithubHttpClient(
                 in_reply_to_id?: number | null;
                 body: string;
             }>(token, `/repos/${owner}/${name}/pulls/${number}/reviews/${reviewId}/comments?per_page=100`);
+            if (rows.length === 0) {
+                return [];
+            }
+            // This REST listing omits line, side and range: read them from the thread each comment opens.
+            const threads = await listReviewThreads(token, repository, number);
+            const opened = new Map(threads.map((thread) => [thread.comments[0]?.databaseId, thread]));
+            const replies = new Set(threads.flatMap((thread) => thread.comments.slice(1).map((c) => c.databaseId)));
             // Replies belong to the thread they answer, not to a new line comment.
             return rows
-                .filter((row) => row.in_reply_to_id == null)
+                .filter((row) => row.in_reply_to_id == null && !replies.has(row.id))
+                .map((row) => {
+                    const thread = opened.get(row.id);
+                    if (!thread) {
+                        return row;
+                    }
+                    const placed = thread.line != null && !thread.isOutdated;
+                    return {
+                        ...row,
+                        line: placed ? thread.line : null,
+                        original_line: thread.originalLine,
+                        side: thread.side,
+                        start_line: placed ? thread.startLine : null,
+                        start_side: thread.startSide,
+                    };
+                })
                 .map((row) => ({
                     id: row.id,
                     nodeId: row.node_id,
@@ -2465,6 +2456,44 @@ export function createGithubHttpClient(
     }
 
     /** Every row of a paginated REST list (GitHub caps `per_page` at 100). */
+    async function listReviewThreads(token: string, repository: string, number: number): Promise<Array<ReviewThread>> {
+        const [owner = "", name = ""] = repository.split("/");
+        const threads: Array<ReviewThread> = [];
+        let cursor: string | null = null;
+
+        for (let page = 0; page < 20; page++) {
+            const data: ReviewThreadsQuery = await graphql<ReviewThreadsQuery>(token, REVIEW_THREADS_QUERY, {
+                owner,
+                name,
+                number,
+                cursor,
+            });
+            const connection = data.repository?.pullRequest?.reviewThreads;
+
+            if (!connection) {
+                throw new EasyReviewError(
+                    "not-found",
+                    `${repository}#${number} does not exist, or this session cannot see it.`,
+                );
+            }
+
+            for (const node of connection.nodes) {
+                const thread = toReviewThread(node);
+                if (thread) {
+                    threads.push(thread);
+                }
+            }
+
+            if (!connection.pageInfo.hasNextPage) {
+                break;
+            }
+
+            cursor = connection.pageInfo.endCursor;
+        }
+
+        return threads;
+    }
+
     async function restPages<TRow>(token: string, firstPath: string): Promise<Array<TRow>> {
         const rows: Array<TRow> = [];
         let path: string | null = firstPath;
