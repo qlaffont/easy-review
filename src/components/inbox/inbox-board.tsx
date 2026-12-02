@@ -738,7 +738,8 @@ function InboxOpenAllButton({
     return (
         <>
             <HelpTooltip label={pending ? "Loading pull requests…" : "Open all in new tabs"}>
-                <span className="inline-flex">
+                {/* Opening a batch of tabs is a desktop workflow, and phones need the header room. */}
+                <span className="inline-flex max-sm:hidden">
                     <Button
                         type="button"
                         size="icon-sm"
@@ -823,7 +824,8 @@ function InboxAutoMergeAllButton({
                                 ) : (
                                     <GitMerge className="size-3.5" aria-hidden="true" />
                                 )}
-                                {pending ? "Merging…" : selected.buttonLabel}
+                                {/* The aria-label names the action; phones keep only the icon. */}
+                                <span className="max-sm:hidden">{pending ? "Merging…" : selected.buttonLabel}</span>
                             </Button>
                         </AlertDialogTrigger>
                     </span>

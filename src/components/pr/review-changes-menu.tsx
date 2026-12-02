@@ -243,7 +243,7 @@ export function ReviewChangesMenu({ repository, number }: { repository: string; 
                         size="sm"
                         className="bg-[#1f883d] text-white hover:bg-[#1a7f37] focus-visible:ring-[#1f883d]/40 dark:bg-[#238636] dark:hover:bg-[#2ea043]"
                     >
-                        Review changes
+                        Review<span className="max-sm:hidden"> changes</span>
                         {pendingCount > 0 ? (
                             <span className="rounded-full bg-white/20 px-1.5 text-[10px] font-semibold tabular-nums">
                                 {pendingCount}

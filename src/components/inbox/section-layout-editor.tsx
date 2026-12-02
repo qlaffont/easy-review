@@ -152,7 +152,8 @@ export function SectionLayoutEditor({ open, onOpenChange }: { open: boolean; onO
     return (
         <>
             <Dialog open={open} onOpenChange={onOpenChange}>
-                <DialogContent className="flex max-h-[90svh] w-full flex-col gap-4 overflow-hidden sm:max-w-2xl">
+                {/* Below sm the header and preferences fill the screen, so the whole dialog scrolls instead of the list alone. */}
+                <DialogContent className="flex max-h-[90svh] w-full flex-col gap-4 overflow-hidden max-sm:overflow-y-auto sm:max-w-2xl">
                     <DialogHeader className="min-w-0 shrink-0 space-y-1.5 pr-8 text-left">
                         <SettingsDialogTitle
                             icon={Inbox}
@@ -352,7 +353,7 @@ export function SectionLayoutEditor({ open, onOpenChange }: { open: boolean; onO
                                 items={visible.map((entry) => entry.id)}
                                 strategy={verticalListSortingStrategy}
                             >
-                                <ul className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5">
+                                <ul className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pr-0.5 max-sm:flex-none max-sm:overflow-visible">
                                     {visible.map((entry, index) => (
                                         <SectionLayoutRow
                                             key={entry.id}
@@ -481,7 +482,7 @@ function SectionLayoutRow({
                 transition,
             }}
         >
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <button
                     type="button"
                     ref={setActivatorNodeRef}
@@ -504,7 +505,7 @@ function SectionLayoutRow({
                     className="min-w-0 flex-1"
                     onChange={(event) => onLabel(event.target.value)}
                 />
-                <div className="flex shrink-0 items-center gap-0.5">
+                <div className="flex shrink-0 items-center gap-0.5 max-sm:basis-full max-sm:justify-end">
                     <Button
                         type="button"
                         size="icon-sm"
@@ -558,7 +559,7 @@ function SectionLayoutRow({
 
             <SectionFilterSummaryLine sectionId={entry.id} />
 
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 pl-16">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 sm:pl-16">
                 <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
                     <label className="flex items-center gap-2 text-xs text-muted-foreground">
                         <Switch
@@ -590,7 +591,7 @@ function SectionLayoutRow({
             </div>
 
             {appearanceOpen ? (
-                <div className="flex flex-col gap-3 border-t pt-2 pl-16">
+                <div className="flex flex-col gap-3 border-t pt-2 sm:pl-16">
                     <div className="flex flex-col gap-1.5">
                         <span className="text-xs font-medium text-muted-foreground">Color</span>
                         <div className="flex flex-wrap gap-1.5">

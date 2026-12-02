@@ -504,7 +504,7 @@ function StateBadge({ pullRequest, compact }: { pullRequest: Headline; compact?:
             )}
         >
             <Icon className={compact ? "size-3" : "size-3.5"} aria-hidden="true" />
-            {label}
+            <span className={compact ? "max-sm:sr-only" : undefined}>{label}</span>
         </span>
     );
 }
@@ -670,16 +670,19 @@ function StickyPullRequestBar({ headline, visible }: { headline: Headline; visib
                     </div>
                     <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
                         <span className="shrink-0">by {headline.author}</span>
-                        <CopyableBranch name={headline.baseRefName} tone="sky" compact />
-                        <span aria-hidden="true" className="shrink-0">
-                            ←
+                        {/* Branches stay in the full header; phones have no room for them here. */}
+                        <span className="flex min-w-0 items-center gap-1.5 max-sm:hidden">
+                            <CopyableBranch name={headline.baseRefName} tone="sky" compact />
+                            <span aria-hidden="true" className="shrink-0">
+                                ←
+                            </span>
+                            <CopyableBranch name={headline.headRefName} tone="sky" compact />
                         </span>
-                        <CopyableBranch name={headline.headRefName} tone="sky" compact />
                     </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                     <HelpTooltip label="Open on GitHub">
-                        <Button variant="ghost" size="icon-sm" className="size-8" asChild>
+                        <Button variant="ghost" size="icon-sm" className="size-8 max-sm:hidden" asChild>
                             <a href={headline.url} target="_blank" rel="noreferrer">
                                 <ExternalLink className="size-3.5" aria-hidden="true" />
                                 <span className="sr-only">Open on GitHub</span>

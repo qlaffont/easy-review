@@ -194,7 +194,7 @@ export const PullRequestRow = memo(function PullRequestRow({
     const hasConflicts = pullRequestHasMergeConflicts(pullRequest);
 
     const rowClassName = cn(
-        "inbox-row grid cursor-pointer grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 border-b px-3 py-2 text-sm no-underline last:border-b-0 hover:bg-accent/60",
+        "inbox-row grid cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1 border-b sm:grid-cols-[auto_minmax(0,1fr)_auto] px-3 py-2 text-sm no-underline last:border-b-0 hover:bg-accent/60",
         selected && "bg-accent",
     );
 
@@ -243,7 +243,8 @@ export const PullRequestRow = memo(function PullRequestRow({
                 </span>
             </span>
 
-            <span className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground tabular-nums">
+            {/* Below sm the meta drops under the title so the title keeps the row width. */}
+            <span className="col-start-2 flex shrink-0 items-center gap-3 text-xs text-muted-foreground tabular-nums sm:col-start-auto">
                 <ReviewerAvatars pullRequest={pullRequest} />
                 {pullRequest.commentCount > 0 ? (
                     <HelpTooltip label={`${pullRequest.commentCount} comments`}>
@@ -262,7 +263,7 @@ export const PullRequestRow = memo(function PullRequestRow({
                 <RelativeTime
                     iso={pullRequest.updatedAt}
                     createdAt={pullRequest.createdAt}
-                    className="w-14 text-right"
+                    className="sm:w-14 sm:text-right"
                 />
             </span>
         </>

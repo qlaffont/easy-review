@@ -58,7 +58,9 @@ export function AppHeader() {
                     <span className="grid size-7 place-items-center rounded-md border border-sky-500/35 bg-sky-500/15 text-sky-700 dark:border-sky-400/40 dark:text-sky-300">
                         <Inbox className="size-3.5" aria-hidden="true" />
                     </span>
-                    <span className="text-sm font-semibold tracking-tight">Easy Review</span>
+                    <span className="text-sm font-semibold tracking-tight whitespace-nowrap max-sm:sr-only">
+                        Easy Review
+                    </span>
                 </span>
                 <RepoPickerTrigger />
             </div>
@@ -73,7 +75,7 @@ export function AppHeader() {
                                 {viewer?.login.slice(0, 1)}
                             </span>
                         )}
-                        {viewer?.login}
+                        <span className="max-sm:sr-only">{viewer?.login}</span>
                     </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-56">

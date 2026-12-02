@@ -37,22 +37,25 @@ export function DiffSettingsMenu({
                 </DropdownMenuTrigger>
             </HelpTooltip>
             <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Layout</DropdownMenuLabel>
-                <DropdownMenuItem onSelect={() => onChange({ layout: "unified" })}>
+                {/* Narrow viewports always render unified, so the layout choice only applies from md up. */}
+                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground max-md:hidden">
+                    Layout
+                </DropdownMenuLabel>
+                <DropdownMenuItem className="max-md:hidden" onSelect={() => onChange({ layout: "unified" })}>
                     <Check
                         className={preferences.layout === "unified" ? "opacity-100" : "opacity-0"}
                         aria-hidden="true"
                     />
                     Unified
                 </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => onChange({ layout: "split" })}>
+                <DropdownMenuItem className="max-md:hidden" onSelect={() => onChange({ layout: "split" })}>
                     <Check
                         className={preferences.layout === "split" ? "opacity-100" : "opacity-0"}
                         aria-hidden="true"
                     />
                     Split
                 </DropdownMenuItem>
-                <DropdownMenuSeparator />
+                <DropdownMenuSeparator className="max-md:hidden" />
                 <DropdownMenuCheckboxItem
                     checked={preferences.showFileList}
                     onCheckedChange={(checked) => onChange({ showFileList: checked === true })}
@@ -67,6 +70,7 @@ export function DiffSettingsMenu({
                     </span>
                 </DropdownMenuCheckboxItem>
                 <DropdownMenuCheckboxItem
+                    className="max-md:hidden"
                     checked={preferences.fullWidth}
                     onCheckedChange={(checked) => onChange({ fullWidth: checked === true })}
                 >

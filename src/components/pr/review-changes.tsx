@@ -32,6 +32,7 @@ import { Button } from "#/components/ui/button.tsx";
 import { HelpTooltip } from "#/components/ui/help-tooltip.tsx";
 import { Input } from "#/components/ui/input.tsx";
 import { DiffLoadingSkeleton, FileListLoadingSkeleton } from "#/components/ui/loading.tsx";
+import { useMediaQuery } from "#/hooks/use-media-query.ts";
 import { mentionCandidatesFromPullRequest } from "#/lib/composer-commands.ts";
 import {
     clampFileListWidth,
@@ -96,6 +97,8 @@ export function ReviewChanges({
     const [browsingViewedFile, setBrowsingViewedFile] = useState(Boolean(initialPath));
     const allViewedRef = useRef(false);
     const [preferences, setPreferences] = useDiffPreferences();
+    // Two code columns do not fit a phone screen, so narrow viewports always get the unified diff.
+    const narrowViewport = useMediaQuery("(max-width: 767px)");
     const headSha = page.detail?.headSha ?? "";
     const baseSha = page.detail?.baseSha ?? "";
     const mentionUsers = useMemo(() => mentionCandidatesFromPullRequest(page.detail), [page.detail]);
@@ -458,8 +461,8 @@ export function ReviewChanges({
         <div className={cn(preferences.fullWidth && "relative left-1/2 w-screen max-w-[100vw] -translate-x-1/2 px-4")}>
             <CommentUiStateProvider>
                 <section id="review" className="flex min-h-0 scroll-mt-20 flex-col overflow-hidden rounded-lg border">
-                    <header className="flex shrink-0 items-center justify-between gap-3 border-b bg-muted/40 px-3 py-2">
-                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b bg-muted/40 px-3 py-2">
+                        <div className="flex min-w-0 flex-auto flex-wrap items-center gap-x-3 gap-y-1">
                             <h2 className="shrink-0 text-sm font-medium">
                                 Files changed
                                 {fileCount !== null ? (
@@ -496,7 +499,7 @@ export function ReviewChanges({
                                 </span>
                             ) : null}
                         </div>
-                        <div className="flex shrink-0 items-center gap-2">
+                        <div className="ml-auto flex shrink-0 items-center gap-2">
                             <HelpTooltip
                                 label={
                                     preferences.fullWidth
@@ -504,11 +507,12 @@ export function ReviewChanges({
                                         : "Expand Files changed to full viewport width"
                                 }
                             >
+                                {/* The panel already spans the screen below md. */}
                                 <Button
                                     type="button"
                                     variant="ghost"
                                     size="sm"
-                                    className="h-7 gap-1.5 px-2 text-xs"
+                                    className="h-7 gap-1.5 px-2 text-xs max-md:hidden"
                                     aria-pressed={preferences.fullWidth}
                                     aria-label={preferences.fullWidth ? "Exit full width" : "Full width"}
                                     onClick={() => setPreferences({ fullWidth: !preferences.fullWidth })}
@@ -587,7 +591,7 @@ export function ReviewChanges({
                                                 "animate-spin",
                                         )}
                                     />
-                                    Refresh
+                                    <span className="max-sm:sr-only">Refresh</span>
                                 </Button>
                             </HelpTooltip>
                             <ReviewChangesMenu repository={repository} number={number} />
@@ -618,7 +622,7 @@ export function ReviewChanges({
                         </div>
                     ) : null}
 
-                    <div className="flex min-h-0 h-[min(70svh,52rem)] flex-col md:flex-row">
+                    <div className="flex min-h-0 h-[calc(100svh-5rem)] flex-col md:h-[min(70svh,52rem)] md:flex-row">
                         <aside
                             className={cn(
                                 "relative min-h-0 shrink-0 overflow-hidden border-border",
@@ -698,7 +702,7 @@ export function ReviewChanges({
                                             number={number}
                                             canApplySuggestions={page.detail?.state === "open" && !isolatingRange}
                                             mentionUsers={mentionUsers}
-                                            layout={preferences.layout}
+                                            layout={narrowViewport ? "unified" : preferences.layout}
                                             splitView={preferences.splitView}
                                             splitRatio={preferences.splitRatio}
                                             onSplitViewChange={(splitView) => setPreferences({ splitView })}
@@ -828,7 +832,7 @@ function ViewedProgress({ viewed, total }: { viewed: number; total: number }) {
 
     return (
         <div
-            className="flex items-center gap-2 text-xs text-muted-foreground"
+            className="flex shrink-0 items-center gap-2 text-xs whitespace-nowrap text-muted-foreground"
             aria-label={`${viewed} of ${total} viewed`}
         >
             <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true" className="shrink-0">

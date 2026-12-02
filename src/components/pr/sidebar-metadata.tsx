@@ -978,7 +978,7 @@ function MetadataSection<T>({
                                         type="button"
                                         disabled={busy}
                                         aria-label={`Edit ${title.toLowerCase()}`}
-                                        className="cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+                                        className="cursor-pointer rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 pointer-coarse:p-3"
                                     >
                                         <Settings2 className="size-3.5" aria-hidden="true" />
                                     </button>

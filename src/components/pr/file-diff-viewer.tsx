@@ -666,7 +666,7 @@ function FileDiffHeader({
     return (
         <header className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/30 px-2 py-1.5">
             <code
-                className="min-w-0 flex-1 truncate font-mono text-xs"
+                className="min-w-0 flex-1 truncate font-mono text-xs max-sm:basis-full"
                 title={file?.previousPath ? `Renamed from ${file.previousPath}` : path}
             >
                 {file?.previousPath && file.previousPath !== path ? (
