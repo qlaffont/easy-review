@@ -1787,19 +1787,33 @@ function VirtualDiffLines({
         if (!root || !scroller) {
             return;
         }
+        const body = document.body.style;
+        const releasePage = () => {
+            body.removeProperty("user-select");
+            body.removeProperty("-webkit-user-select");
+        };
         const onMouseDown = (event: MouseEvent) => {
-            const pane =
-                event.target instanceof Element
-                    ? event.target.closest<HTMLElement>("[data-diff-pane]")?.dataset.diffPane
-                    : undefined;
+            const target = event.target instanceof Element ? event.target : null;
+            const pane = target?.closest<HTMLElement>("[data-diff-pane]")?.dataset.diffPane;
             if (pane === "LEFT" || pane === "RIGHT") {
                 root.dataset.selectSide = pane;
             } else {
                 delete root.dataset.selectSide;
             }
+            // Keep a drag that starts in the code inside the code (cells are select-text): drifting
+            // past the gutter otherwise extends the selection over the file list and page header.
+            if (event.button === 0 && target?.closest("[data-diff-code]")) {
+                body.setProperty("user-select", "none");
+                body.setProperty("-webkit-user-select", "none");
+                window.addEventListener("mouseup", releasePage, { once: true });
+            }
         };
         scroller.addEventListener("mousedown", onMouseDown);
-        return () => scroller.removeEventListener("mousedown", onMouseDown);
+        return () => {
+            scroller.removeEventListener("mousedown", onMouseDown);
+            window.removeEventListener("mouseup", releasePage);
+            releasePage();
+        };
     }, []);
 
     useEffect(() => {
