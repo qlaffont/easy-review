@@ -23,6 +23,15 @@ const DEFAULT_PREFERENCES: StackPreferences = {
     openNextInStackAfterReview: false,
 };
 
+function parsePreferences(parsed: Partial<StackPreferences>): StackPreferences {
+    return {
+        enabled: Boolean(parsed.enabled),
+        hideClosed: Boolean(parsed.hideClosed),
+        expandByDefault: Boolean(parsed.expandByDefault),
+        openNextInStackAfterReview: Boolean(parsed.openNextInStackAfterReview),
+    };
+}
+
 function readPreferences(): StackPreferences {
     if (typeof window === "undefined") {
         return DEFAULT_PREFERENCES;
@@ -34,13 +43,7 @@ function readPreferences(): StackPreferences {
             return DEFAULT_PREFERENCES;
         }
 
-        const parsed = JSON.parse(raw) as Partial<StackPreferences>;
-        return {
-            enabled: Boolean(parsed.enabled),
-            hideClosed: Boolean(parsed.hideClosed),
-            expandByDefault: Boolean(parsed.expandByDefault),
-            openNextInStackAfterReview: Boolean(parsed.openNextInStackAfterReview),
-        };
+        return parsePreferences(JSON.parse(raw) as Partial<StackPreferences>);
     } catch {
         return DEFAULT_PREFERENCES;
     }
@@ -101,6 +104,11 @@ export function getStackPreferences(): StackPreferences {
 
 export function replaceStackPreferences(preferences: StackPreferences): void {
     commitPreferences(preferences);
+}
+
+/** Apply untrusted settings; missing fields keep their current value. */
+export function importStackPreferences(imported: Partial<StackPreferences> | undefined): void {
+    commitPreferences(parsePreferences({ ...getPreferences(), ...imported }));
 }
 
 export function areStacksEnabled(): boolean {

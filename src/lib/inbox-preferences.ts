@@ -27,6 +27,13 @@ function getBrowserLocalStorage(): Storage | null {
     return globalStorage ?? null;
 }
 
+function parsePreferences(parsed: Partial<InboxPreferences>): InboxPreferences {
+    return {
+        backgroundNotifications: Boolean(parsed.backgroundNotifications),
+        openInEasyReview: Boolean(parsed.openInEasyReview),
+    };
+}
+
 function readPreferences(): InboxPreferences {
     const storage = getBrowserLocalStorage();
     if (!storage) {
@@ -39,11 +46,7 @@ function readPreferences(): InboxPreferences {
             return DEFAULT_PREFERENCES;
         }
 
-        const parsed = JSON.parse(raw) as Partial<InboxPreferences>;
-        return {
-            backgroundNotifications: Boolean(parsed.backgroundNotifications),
-            openInEasyReview: Boolean(parsed.openInEasyReview),
-        };
+        return parsePreferences(JSON.parse(raw) as Partial<InboxPreferences>);
     } catch {
         return DEFAULT_PREFERENCES;
     }
@@ -101,6 +104,16 @@ export function useInboxPreferences() {
     }
 
     return [preferences, setPreferences] as const;
+}
+
+/** Sync read for settings export. */
+export function getInboxPreferences(): InboxPreferences {
+    return getPreferences();
+}
+
+/** Apply untrusted settings; missing fields keep their current value. */
+export function importInboxPreferences(imported: Partial<InboxPreferences> | undefined): void {
+    commitPreferences(parsePreferences({ ...getPreferences(), ...imported }));
 }
 
 export function inboxPreferencesEnabled(): boolean {

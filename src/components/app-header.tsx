@@ -1,4 +1,5 @@
-import { FileDiff, Inbox, Layers, LogOut, Settings2 } from "lucide-react";
+import { ClipboardCopy, ClipboardPaste, FileDiff, Inbox, Layers, LogOut, Settings2 } from "lucide-react";
+import { useTheme } from "next-themes";
 import { lazy, Suspense, useState } from "react";
 
 import { RepoPickerTrigger } from "#/components/repos/repo-picker.tsx";
@@ -14,7 +15,8 @@ import {
 import { LazyChunkFallback } from "#/components/ui/loading.tsx";
 import { useInboxPreferences } from "#/lib/inbox-preferences.ts";
 import { useSession, useSessionState } from "#/lib/session/provider.tsx";
-import { notifySuccess } from "#/lib/toast.ts";
+import { applySettings, parseSettings, serializeSettings } from "#/lib/settings-transfer.ts";
+import { notifyCopied, notifyError, notifySuccess } from "#/lib/toast.ts";
 
 const SectionLayoutEditor = lazy(() =>
     import("#/components/inbox/section-layout-editor.tsx").then((module) => ({ default: module.SectionLayoutEditor })),
@@ -46,10 +48,45 @@ export function AppHeader() {
     const session = useSession();
     const viewer = useSessionState((state) => state.auth.viewer);
     const [inboxPreferences] = useInboxPreferences();
+    const { theme, setTheme } = useTheme();
     const [inboxSettingsOpen, setInboxSettingsOpen] = useState(false);
     const [prSettingsOpen, setPrSettingsOpen] = useState(false);
     const [stackSettingsOpen, setStackSettingsOpen] = useState(false);
     const showPrSettings = inboxPreferences.openInEasyReview;
+
+    async function copySettings() {
+        try {
+            await navigator.clipboard.writeText(serializeSettings(session, theme));
+            notifyCopied("settings to clipboard");
+        } catch {
+            notifyError("Could not copy to clipboard");
+        }
+    }
+
+    async function pasteSettings() {
+        let text: string;
+        try {
+            text = await navigator.clipboard.readText();
+        } catch {
+            notifyError("Could not read the clipboard. Allow clipboard access for this site, then try again.");
+            return;
+        }
+
+        try {
+            const settings = parseSettings(text);
+            if (
+                !window.confirm(
+                    "Replace all your settings, selected repositories included, with the ones from the clipboard?",
+                )
+            ) {
+                return;
+            }
+            await applySettings(settings, session, setTheme);
+            notifySuccess("Settings imported");
+        } catch (cause) {
+            notifyError(cause instanceof Error ? cause.message : "Could not import settings.");
+        }
+    }
 
     return (
         <header className="flex h-12 items-center justify-between gap-4 bg-background px-4">
@@ -106,6 +143,15 @@ export function AppHeader() {
                         Stack Settings
                     </DropdownMenuItem>
                     <ThemeMenuSub />
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={() => void copySettings()}>
+                        <ClipboardCopy aria-hidden="true" />
+                        Copy all settings
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => void pasteSettings()}>
+                        <ClipboardPaste aria-hidden="true" />
+                        Paste all settings
+                    </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
                         variant="destructive"

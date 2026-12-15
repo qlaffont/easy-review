@@ -79,6 +79,28 @@ const DEFAULT_PREFERENCES: DiffPreferences = {
     deleteHeadBranchOnMerge: true,
 };
 
+function parsePreferences(parsed: Partial<DiffPreferences>): DiffPreferences {
+    return {
+        layout: parsed.layout === "split" ? "split" : "unified",
+        splitView: parsed.splitView === "old" || parsed.splitView === "new" ? parsed.splitView : "both",
+        splitRatio: clampSplitRatio(typeof parsed.splitRatio === "number" ? parsed.splitRatio : SPLIT_RATIO_DEFAULT),
+        hideWhitespace: Boolean(parsed.hideWhitespace),
+        compactLineHeight: Boolean(parsed.compactLineHeight),
+        wrapLines: Boolean(parsed.wrapLines),
+        minimizeComments: Boolean(parsed.minimizeComments),
+        showFileList: parsed.showFileList !== false,
+        fullWidth: Boolean(parsed.fullWidth),
+        fileListLayout: parsed.fileListLayout === "tree" ? "tree" : "flat",
+        hideTestFiles: Boolean(parsed.hideTestFiles),
+        fileListWidth: clampFileListWidth(
+            typeof parsed.fileListWidth === "number" ? parsed.fileListWidth : FILE_LIST_WIDTH_DEFAULT,
+        ),
+        returnToInboxAfterReviewOrMerge: Boolean(parsed.returnToInboxAfterReviewOrMerge),
+        closeTabAfterReview: Boolean(parsed.closeTabAfterReview),
+        deleteHeadBranchOnMerge: parsed.deleteHeadBranchOnMerge !== false,
+    };
+}
+
 function readPreferences(): DiffPreferences {
     if (typeof window === "undefined") {
         return DEFAULT_PREFERENCES;
@@ -90,28 +112,7 @@ function readPreferences(): DiffPreferences {
             return DEFAULT_PREFERENCES;
         }
 
-        const parsed = JSON.parse(raw) as Partial<DiffPreferences>;
-        return {
-            layout: parsed.layout === "split" ? "split" : "unified",
-            splitView: parsed.splitView === "old" || parsed.splitView === "new" ? parsed.splitView : "both",
-            splitRatio: clampSplitRatio(
-                typeof parsed.splitRatio === "number" ? parsed.splitRatio : SPLIT_RATIO_DEFAULT,
-            ),
-            hideWhitespace: Boolean(parsed.hideWhitespace),
-            compactLineHeight: Boolean(parsed.compactLineHeight),
-            wrapLines: Boolean(parsed.wrapLines),
-            minimizeComments: Boolean(parsed.minimizeComments),
-            showFileList: parsed.showFileList !== false,
-            fullWidth: Boolean(parsed.fullWidth),
-            fileListLayout: parsed.fileListLayout === "tree" ? "tree" : "flat",
-            hideTestFiles: Boolean(parsed.hideTestFiles),
-            fileListWidth: clampFileListWidth(
-                typeof parsed.fileListWidth === "number" ? parsed.fileListWidth : FILE_LIST_WIDTH_DEFAULT,
-            ),
-            returnToInboxAfterReviewOrMerge: Boolean(parsed.returnToInboxAfterReviewOrMerge),
-            closeTabAfterReview: Boolean(parsed.closeTabAfterReview),
-            deleteHeadBranchOnMerge: parsed.deleteHeadBranchOnMerge !== false,
-        };
+        return parsePreferences(JSON.parse(raw) as Partial<DiffPreferences>);
     } catch {
         return DEFAULT_PREFERENCES;
     }
@@ -162,6 +163,16 @@ export function useDiffPreferences() {
     }
 
     return [preferences, setPreferences] as const;
+}
+
+/** Sync read for settings export. */
+export function getDiffPreferences(): DiffPreferences {
+    return getPreferences();
+}
+
+/** Apply untrusted settings; missing fields keep their current value. */
+export function importDiffPreferences(imported: Partial<DiffPreferences> | undefined): void {
+    commitPreferences(parsePreferences({ ...getPreferences(), ...imported }));
 }
 
 /** Sync read for command-palette / non-React callers. */

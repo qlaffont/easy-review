@@ -58,6 +58,10 @@ Notable flows:
 
 The main switch is stored in `localStorage` (`easy-review:inbox-prefs:v1`). **Notify** is part of the section layout, so it is included in Export / Import and restored by Reset.
 
+## Move settings to another browser
+
+**Account menu → Copy all settings** puts the selected repositories, Inbox sections and preferences, PR settings, Stack settings and theme on the clipboard as JSON. **Paste all settings**, in the other browser, replaces them after a confirmation. Desktop notifications still need that browser's permission. Review drafts, viewed files and queued auto-merges are work in progress, not settings, and stay behind. **Export / Import** in Inbox settings handles the sections alone, as a file.
+
 ## Keyboard
 
 On the inbox: **↑/↓** move selection, **Enter** open (GitHub or Easy Review per setting), **⌘K** command palette.
